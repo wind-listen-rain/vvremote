@@ -589,7 +589,7 @@ String json = VvBridge.nativeMakeJoinCode(
 
 ```json
 {"sources":["https://wind-listen-rain.github.io/vvremote/latest.json","https://cdn.jsdelivr.net/gh/…","https://fastly.jsdelivr.net/gh/…"],
- "download_page":"https://github.com/wind-listen-rain/vvremote/releases/latest",
+ "download_page":"https://wind-listen-rain.github.io/vvremote/#download",
  "check_interval_secs":86400,"timeout_secs":8,"max_bytes":65536}
 ```
 

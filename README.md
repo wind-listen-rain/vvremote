@@ -116,11 +116,18 @@ vv远程 没有会员档位，也不用注册。两台设备要互相找到对�
 
 不同版本之间的连接协议兼容，0.3.x 和 0.4.0 可以互通；麦克风和副屏要两边都是 0.4.0 才能用。
 
-新版本提醒、麦克风、副屏是在上表这些版本之后加的，要等下一次发布的安装包才有；麦克风和副屏要两边都换成新版本才能用，和旧版本连接时其它功能照常。
-
 ## 下载与安装
 
-安装包在本仓库的 [Releases](../../releases) 页面：Windows 安装程序（`.exe`）、Mac 安装镜像（`.dmg`）、安卓平板 APK、Linux 服务器压缩包（`vv-server-linux-x64.tar.gz`）。
+点下面的链接直接下载最新版，也可以到 [项目介绍页](https://wind-listen-rain.github.io/vvremote/#download) 上点按钮下载：
+
+| 设备 | 下载 |
+|---|---|
+| Windows 10/11（64 位） | [vvremote-windows-x64-setup.exe](https://github.com/wind-listen-rain/vvremote/releases/latest/download/vvremote-windows-x64-setup.exe) |
+| Mac（Apple 芯片） | [vvremote-mac-arm64.dmg](https://github.com/wind-listen-rain/vvremote/releases/latest/download/vvremote-mac-arm64.dmg) |
+| 安卓平板（arm64） | [vvremote-android-arm64.apk](https://github.com/wind-listen-rain/vvremote/releases/latest/download/vvremote-android-arm64.apk) |
+| 自己搭服务器（Linux x64） | [vv-server-linux-x64.tar.gz](https://github.com/wind-listen-rain/vvremote/releases/latest/download/vv-server-linux-x64.tar.gz) |
+
+历史版本和校验值在 [Releases](../../releases) 页面。
 
 安装包**没有代码签名**，第一次打开时系统会拦一下：
 
@@ -171,22 +178,9 @@ cargo test --workspace
 - 画面和操作走端到端加密的通道（QUIC/TLS 1.3，双方用各自的公钥互相验证）。走中转时服务器只转发密文，看不到画面。
 - 设备码只用来找到对方，不代表有权限。第一次连接要输入对方屏幕上的配对码（SPAKE2，配对码不经过服务器）；配对之后双方只认对方的公钥。
 - 被控端可以随时从信任列表里移除设备；没有配对过的设备拿不到任何画面和操作通道。
-- 还没做好的：服务器和电脑之间的会合请求是明文 HTTP（见“用法二”里的说明）；本机的私钥、配对码、信任列表以明文保存在数据目录里。
+- 需要知道的：服务器和电脑之间的会合请求是明文 HTTP（见“用法二”里的说明）；本机的私钥、配对码、信任列表以明文保存在数据目录里。
 
 **发现安全问题**：请在仓库的 Security 页私下报告，不要直接开公开 issue。
-
-## 还没做好的
-
-- 安装包没有代码签名（见“下载与安装”）。
-- Windows 被控时，“用户账户控制”确认框、锁屏、登录界面上画面会卡住或变黑；前台是管理员权限的窗口时对方的键鼠不起作用（可以“以管理员身份重新启动”缓解）。还没有做成系统服务。
-- 一边是手机热点时多数直连不了，只能走中转。
-- 还没有：手柄、发送文件夹、平板与电脑之间的剪贴板、同一网络自动发现、一键把服务器装到云主机、会合接口的 TLS、托盘图标、多语言。
-- 麦克风和副屏都还是实验性功能：麦克风只用合成的测试音在 Mac 上走通过整条链路，没用过真实的麦克风和虚拟音频线；副屏在 Mac 被控时实际跑通过（真的建虚拟屏、安卓模拟器上出画面、结束后还原），“Mac 自己接着显示器”的情形只用第二块虚拟屏模拟验证过（副屏上的点击落点准确），真显示器上没试过；Windows 被控的副屏没有运行过。两项在 Windows 上都没运行过，真的平板上也没试过。
-- 新版本提醒在 Windows 上没运行过；不会自动下载安装，有新版本要自己去下载页下载。
-- 第三方组件的许可证清单还没有逐项核对完。
-- 真机测试覆盖有限（开发者手里只有一台 Windows 笔记本、两台 Mac、一台安卓平板）。
-
-更完整的清单见 [项目现状](docs/项目现状.md)。
 
 ## 参与贡献
 

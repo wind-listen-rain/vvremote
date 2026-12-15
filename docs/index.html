@@ -362,6 +362,12 @@ section { padding: 120px 0; }
 /* ---------- 结尾 ---------- */
 .end { text-align: center; }
 .end img.icon { width: 88px; height: 88px; margin: 0 auto 28px; border-radius: 20px; }
+.dl { display: flex; flex-wrap: wrap; justify-content: center; gap: 28px 40px; margin-top: 40px; }
+.dl-item { display: flex; flex-direction: column; align-items: center; gap: 10px; }
+.dl-item:hover { text-decoration: none; }
+.dl-item:hover .btn { background: var(--btn-hover); }
+.dl-sub { font-size: 13px; color: var(--muted); }
+.end .fine { margin-top: 36px; }
 footer { border-top: 1px solid var(--line); padding: 28px 0 48px; font-size: 12px; color: var(--muted); line-height: 1.7; }
 footer p + p { margin-top: 8px; }
 footer a { color: var(--muted); text-decoration: underline; text-underline-offset: 2px; }
@@ -388,7 +394,7 @@ footer a:hover { color: var(--text); }
       <a class="opt" href="#share" data-i18n="nav.share">拼服务器</a>
       <a href="#new" data-i18n="nav.new">新功能</a>
     </div>
-    <a class="pill" data-repo="/releases" href="https://github.com/wind-listen-rain/vvremote/releases" data-i18n="nav.download">下载</a>
+    <a class="pill" href="#download" data-i18n="nav.download">下载</a>
     <button type="button" class="lang-btn" id="langBtn" lang="en" aria-label="Switch to English" title="Switch to English">EN</button>
     <button type="button" class="theme-btn" id="themeBtn" aria-label="切换浅色或深色" title="切换浅色或深色" data-i18n-attr="aria-label:theme.label;title:theme.label">
       <svg class="sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4.2"/><path d="M12 2.5v2.2M12 19.3v2.2M2.5 12h2.2M19.3 12h2.2M5.3 5.3l1.6 1.6M17.1 17.1l1.6 1.6M5.3 18.7l1.6-1.6M17.1 6.9l1.6-1.6"/></svg>
@@ -406,7 +412,7 @@ footer a:hover { color: var(--text); }
     <h1 class="h1" data-i18n="hero.h1">输一串设备码，<br>连上你的另一台电脑。</h1>
     <p class="lead" data-i18n="hero.lead">开源的远程控制软件。<b>没有账号，没有会员</b>，服务器由你自己做主。</p>
     <div class="btns">
-      <a class="btn" data-repo="/releases" href="https://github.com/wind-listen-rain/vvremote/releases" data-i18n="hero.download">下载</a>
+      <a class="btn" href="#download" data-i18n="hero.download">下载</a>
       <a class="textlink more" data-repo="" href="https://github.com/wind-listen-rain/vvremote" data-i18n="hero.source">在 GitHub 查看源码</a>
     </div>
     <p class="hero-note" data-only="en">The app itself is in Chinese only for now. This first release is built for users and networks in mainland China.</p>
@@ -746,13 +752,28 @@ footer a:hover { color: var(--text); }
 </section>
 
 <!-- ======================= 结尾 ======================= -->
-<section class="end">
+<section class="end" id="download">
   <div class="wrap">
     <img class="icon reveal" src="images/icon.png" width="256" height="256" loading="lazy" alt="vv远程 图标" data-i18n-attr="alt:alt.icon">
     <h2 class="h2 reveal" data-i18n="end.h2">现在就试试。</h2>
-    <p class="lead reveal" data-i18n="end.lead">Windows、Mac、安卓平板的安装包都在这里。</p>
+    <p class="lead reveal" data-i18n="end.lead">选你的设备，点一下就开始下载。</p>
+    <div class="dl reveal">
+      <a class="dl-item" data-dl="vvremote-windows-x64-setup.exe" href="https://github.com/wind-listen-rain/vvremote/releases/latest/download/vvremote-windows-x64-setup.exe">
+        <span class="btn" data-i18n="dl.win">下载 Windows 版</span>
+        <span class="dl-sub" data-i18n="dl.win.sub">Windows 10 / 11 · 64 位</span>
+      </a>
+      <a class="dl-item" data-dl="vvremote-mac-arm64.dmg" href="https://github.com/wind-listen-rain/vvremote/releases/latest/download/vvremote-mac-arm64.dmg">
+        <span class="btn" data-i18n="dl.mac">下载 Mac 版</span>
+        <span class="dl-sub" data-i18n="dl.mac.sub">Apple 芯片的 Mac</span>
+      </a>
+      <a class="dl-item" data-dl="vvremote-android-arm64.apk" href="https://github.com/wind-listen-rain/vvremote/releases/latest/download/vvremote-android-arm64.apk">
+        <span class="btn" data-i18n="dl.and">下载安卓平板版</span>
+        <span class="dl-sub" data-i18n="dl.and.sub">Android 5.0 以上 · arm64</span>
+      </a>
+    </div>
+    <p class="fine center reveal" style="margin-left:auto;margin-right:auto" data-i18n="dl.fine">安装包没有代码签名，第一次打开时系统会拦一下：Windows 点“更多信息”再点“仍要运行”，Mac 到“系统设置 → 隐私与安全性”里点“仍要打开”，安卓允许“安装未知来源的应用”。</p>
     <div class="btns reveal">
-      <a class="btn" data-repo="/releases" href="https://github.com/wind-listen-rain/vvremote/releases" data-i18n="end.download">下载</a>
+      <a class="textlink more" data-dl="vv-server-linux-x64.tar.gz" href="https://github.com/wind-listen-rain/vvremote/releases/latest/download/vv-server-linux-x64.tar.gz" data-i18n="dl.server">下载服务器程序（Linux）</a>
       <a class="textlink more" data-repo="" href="https://github.com/wind-listen-rain/vvremote" data-i18n="end.source">查看源码</a>
     </div>
   </div>
@@ -776,6 +797,10 @@ footer a:hover { color: var(--text); }
   const REPO_URL = "https://github.com/wind-listen-rain/vvremote";
   document.querySelectorAll("a[data-repo]").forEach(function (a) {
     a.href = REPO_URL + a.getAttribute("data-repo");
+  });
+  // 下载按钮直接指向最新一次发布里的文件，文件名固定、不带版本号，所以每次发新版不用改页面。
+  document.querySelectorAll("a[data-dl]").forEach(function (a) {
+    a.href = REPO_URL + "/releases/latest/download/" + a.getAttribute("data-dl");
   });
 
   // 英文版文字。键对应页面里的 data-i18n / data-i18n-attr；中文就是页面里原本的文字。
@@ -945,8 +970,15 @@ footer a:hover { color: var(--text); }
 
     "alt.icon": "vvremote icon",
     "end.h2": "Try it now.",
-    "end.lead": "Installers for Windows, Mac and Android tablets are all here.",
-    "end.download": "Download",
+    "end.lead": "Pick your device. One click starts the download.",
+    "dl.win": "Download for Windows",
+    "dl.win.sub": "Windows 10 / 11 · 64-bit",
+    "dl.mac": "Download for Mac",
+    "dl.mac.sub": "Macs with Apple silicon",
+    "dl.and": "Download for Android tablets",
+    "dl.and.sub": "Android 5.0 or later · arm64",
+    "dl.fine": "The installers are not code-signed, so your system will stop you the first time. On Windows, click “More info”, then “Run anyway”. On a Mac, go to System Settings → Privacy & Security and click “Open Anyway”. On Android, allow installing apps from unknown sources.",
+    "dl.server": "Download the server program (Linux)",
     "end.source": "View source",
 
     "foot.license": "vvremote is open-source software. The desktop and tablet apps are licensed under GPL-3.0; the server under AGPL-3.0.",

@@ -44,7 +44,7 @@ pub const MANIFEST_URLS: [&str; 3] = [
 ];
 
 /// 下载页（固定地址；“去下载”只打开它）。仓库改名时与 [`MANIFEST_URLS`] 一起改。
-pub const DOWNLOAD_PAGE: &str = "https://github.com/wind-listen-rain/vvremote/releases/latest";
+pub const DOWNLOAD_PAGE: &str = "https://wind-listen-rain.github.io/vvremote/#download";
 
 /// 自动检查的间隔（秒）：24 小时。
 pub const CHECK_INTERVAL_SECS: u64 = 24 * 3600;
