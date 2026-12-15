@@ -12,6 +12,14 @@
   开源 · 没有官方服务器 · 没有账号 · 设备码直连
 </p>
 
+<h3 align="center">
+  <a href="https://wind-listen-rain.github.io/vvremote/">官网 · 了解 vv远程</a>
+  &nbsp;&nbsp;|&nbsp;&nbsp;
+  <a href="https://wind-listen-rain.github.io/vvremote/#download">下载</a>
+  &nbsp;&nbsp;|&nbsp;&nbsp;
+  <a href="https://wind-listen-rain.github.io/vvremote/?lang=en">English</a>
+</h3>
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/desktop-home-dark.png">
@@ -24,9 +32,9 @@
 vv远程 没有会员档位，也不用注册。两台设备要互相找到对方，需要一台“牵线”的服务器——
 它要么是**同一个网络里的某台电脑**，要么是**你自己的云主机**。项目方不运营任何服务器。
 
+- 第一次来：先看[官网](https://wind-listen-rain.github.io/vvremote/)，有图文介绍、价格对比和下载按钮（中英文可切换）
 - 想先了解做到哪一步了：[项目现状](docs/项目现状.md)
 - 想看实现细节：[技术说明](docs/技术说明.md)
-- 项目介绍页（中英文可切换）：`docs/index.html`
 
 ## 两种用法
 
@@ -118,14 +126,7 @@ vv远程 没有会员档位，也不用注册。两台设备要互相找到对�
 
 ## 下载与安装
 
-点下面的链接直接下载最新版，也可以到 [项目介绍页](https://wind-listen-rain.github.io/vvremote/#download) 上点按钮下载：
-
-| 设备 | 下载 |
-|---|---|
-| Windows 10/11（64 位） | [vvremote-windows-x64-setup.exe](https://github.com/wind-listen-rain/vvremote/releases/latest/download/vvremote-windows-x64-setup.exe) |
-| Mac（Apple 芯片） | [vvremote-mac-arm64.dmg](https://github.com/wind-listen-rain/vvremote/releases/latest/download/vvremote-mac-arm64.dmg) |
-| 安卓平板（arm64） | [vvremote-android-arm64.apk](https://github.com/wind-listen-rain/vvremote/releases/latest/download/vvremote-android-arm64.apk) |
-| 自己搭服务器（Linux x64） | [vv-server-linux-x64.tar.gz](https://github.com/wind-listen-rain/vvremote/releases/latest/download/vv-server-linux-x64.tar.gz) |
+请到 **[官网的下载区](https://wind-listen-rain.github.io/vvremote/#download)** 选你的设备，点一下就开始下载：Windows 安装程序、Mac 安装镜像、安卓平板 APK，以及自己搭服务器用的 Linux 程序。
 
 历史版本和校验值在 [Releases](../../releases) 页面。
 
