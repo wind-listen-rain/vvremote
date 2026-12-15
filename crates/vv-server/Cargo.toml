@@ -1,0 +1,30 @@
+[package]
+name = "vv-server"
+description = "vv远程：自建会合服务器（设备码 -> iroh 地址）"
+license = "AGPL-3.0-only"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "vv-server"
+path = "src/main.rs"
+
+[dependencies]
+vv-proto = { path = "../vv-proto" }
+iroh.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+rand.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+axum.workspace = true
+blake3.workspace = true
+socket2.workspace = true

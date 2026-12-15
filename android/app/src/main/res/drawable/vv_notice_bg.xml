@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 安全提示的底色（与电脑版的提示条同一个意思） -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+    <solid android:color="@color/vv_warning_bg" />
+    <corners android:radius="12dp" />
+</shape>

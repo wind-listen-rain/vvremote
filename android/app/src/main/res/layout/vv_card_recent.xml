@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/recent_card"
+    style="@style/VvCard">
+
+    <TextView style="@style/VvCardTitle" android:text="@string/recent_title" />
+
+    <TextView
+        android:id="@+id/recent_hint"
+        style="@style/VvHint"
+        android:layout_marginTop="4dp"
+        android:text="@string/recent_help" />
+
+    <LinearLayout
+        android:id="@+id/recent_list"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="8dp"
+        android:orientation="vertical" />
+
+    <TextView
+        android:id="@+id/recent_empty"
+        style="@style/VvHint"
+        android:layout_marginTop="12dp"
+        android:text="@string/recent_empty" />
+
+    <TextView
+        android:id="@+id/server_summary"
+        style="@style/VvHint"
+        android:layout_marginTop="20dp"
+        android:background="?android:attr/selectableItemBackground"
+        android:minHeight="40dp"
+        android:gravity="center_vertical"
+        android:textSize="13sp" />
+</LinearLayout>

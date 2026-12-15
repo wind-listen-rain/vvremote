@@ -1,0 +1,24 @@
+[package]
+name = "vv-client"
+description = "vv远程：与平台无关的主控端逻辑（选画质、移动端主控会话），桌面版和安卓版共用"
+license = "GPL-3.0-only"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+vv-agent = { path = "../vv-agent" }
+vv-proto = { path = "../vv-proto" }
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+vv-server = { path = "../vv-server" }
+rand.workspace = true

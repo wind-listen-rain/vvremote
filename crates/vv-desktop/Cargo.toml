@@ -1,0 +1,75 @@
+[package]
+name = "vv-desktop"
+description = "vv远程：桌面程序（允许控制本机 / 控制远程电脑），驱动随附的 Sunshine 与 Moonlight"
+license = "GPL-3.0-only"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+# eframe 0.38 要求 Rust 1.95。
+rust-version = "1.95"
+
+[lib]
+name = "vv_desktop"
+path = "src/lib.rs"
+
+[[bin]]
+name = "vvremote"
+path = "src/main.rs"
+
+[dependencies]
+vv-agent = { path = "../vv-agent" }
+vv-client = { path = "../vv-client" }
+vv-proto = { path = "../vv-proto" }
+# “把这台电脑当服务器”：在程序自己的运行时里启动会合服务器。vv-server 是 AGPL-3.0-only、本程序是
+# GPL-3.0-only，两者都是本项目自己的代码；GPLv3 第 13 条允许把它们合在一个程序里分发（合起来的程序中
+# vv-server 那一部分仍按 AGPL 的要求提供源码）。各 crate 自己的许可证字段不变。
+vv-server = { path = "../vv-server" }
+# 本机网卡的地址（内置服务器算“别的设备可以用哪些地址找到我”）。iroh 用的 netwatch 已经带进来了同一版本的
+# 这个库，不增加新的依赖。MIT 许可。
+netdev = "0.48"
+# 生成二维码（“添加设备”里连接码的二维码）。Nayuki 的 qrcodegen：一个源文件、没有任何依赖。MIT 许可。
+qrcodegen = "1.8"
+# 新版本提醒：去取版本清单（https）。这两个库 iroh 和 vv-agent 已经带进来了同一版本（reqwest 只开了
+# rustls-no-provider，证书由 rustls-platform-verifier 按系统的证书库校验），不增加新的依赖。
+# reqwest 是 MIT 或 Apache-2.0，rustls 是 Apache-2.0、ISC 或 MIT。
+reqwest.workspace = true
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+rand.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+eframe = { version = "0.38", default-features = false, features = ["wgpu", "default_fonts", "clipboard"] }
+png = "0.18"
+# 一键导出日志用：只开 deflate（纯 Rust 的 miniz_oxide 后端），不带加密和其它压缩算法。MIT 许可。
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+# 麦克风：采集本机麦克风（控制远程电脑时）、把对方的声音放进虚拟线缆（允许控制本机时）。纯 Rust 的声卡接口
+# （macOS 用 CoreAudio，Windows 用 WASAPI），不开任何可选特性。Apache-2.0 许可。只在电脑版里用（安卓用 Java 的 AudioRecord）。
+cpal = { version = "0.18", default-features = false }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.56"
+# 剪贴板文字的读写（同步剪贴板用）。eframe 的 clipboard 特性已经带进来了这个库，这里只开文字（不要图片），
+# 不增加新的依赖。arboard 是 MIT 或 Apache-2.0 许可，它用的 clipboard-win 是 BSL-1.0。变更计数和“保密内容”标记直接调系统函数（见 platform/windows.rs）。
+arboard = { version = "3.7", default-features = false }
+
+# macOS 的剪贴板（NSPasteboard）：变更计数、内容类型、读写文字。这几个库 eframe 已经带进来了
+# （NSPasteboard 特性也已经开着），这里只是直接使用，不增加新的依赖。objc2、objc2-foundation 是 MIT 许可，objc2-app-kit 是 Zlib 或 Apache-2.0 或 MIT。
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSArray", "NSEnumerator"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSPasteboard"] }
+
+# 发送文件时弹系统的“选择文件”对话框（macOS 的 NSOpenPanel、Windows 的 IFileOpenDialog）。MIT 许可。
+# 只在 macOS 和 Windows 上用；关掉默认特性（那是 Linux 的 xdg-portal、wayland）。它用的 objc2 系列和
+# windows-sys 等库 eframe 已经带进来了。
+[target.'cfg(any(target_os = "macos", windows))'.dependencies]
+rfd = { version = "0.18", default-features = false }
+

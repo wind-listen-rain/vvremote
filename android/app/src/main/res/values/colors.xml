@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 与图标同一套蓝色 -->
+    <color name="vv_accent">#FF1752D9</color>
+    <color name="vv_accent_light">#FF408EFF</color>
+    <color name="vv_bg">#FFF3F5F9</color>
+    <color name="vv_card">#FFFFFFFF</color>
+    <color name="vv_text">#FF1C1F26</color>
+    <color name="vv_text_secondary">#FF5F6673</color>
+    <color name="vv_divider">#FFE1E5EC</color>
+    <color name="vv_warning">#FFB25E00</color>
+    <color name="vv_error">#FFC62828</color>
+    <color name="vv_good">#FF2E7D32</color>
+    <color name="vv_accent_soft">#FFE8F0FE</color>
+    <color name="vv_warning_bg">#FFFFF4E5</color>
+    <color name="vv_code_bg">#FFF1F3F7</color>
+</resources>

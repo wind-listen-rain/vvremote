@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 浅色背景上用深色的状态栏图标 -->
+    <style name="VvTheme" parent="VvThemeBase">
+        <item name="android:windowLightStatusBar">true</item>
+    </style>
+</resources>

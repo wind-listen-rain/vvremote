@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/root"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:orientation="vertical">
+
+    <include layout="@layout/vv_header" />
+
+    <ScrollView
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1">
+
+        <FrameLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content">
+
+            <com.vvremote.android.ui.MaxWidthLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_gravity="center_horizontal"
+                android:maxWidth="@dimen/vv_content_max_width"
+                android:orientation="vertical"
+                android:padding="@dimen/vv_page_padding">
+
+                <LinearLayout style="@style/VvCard">
+
+                    <TextView
+                        android:id="@+id/about_version"
+                        style="@style/VvCardTitle" />
+
+                    <TextView
+                        android:id="@+id/about_text"
+                        style="@style/VvHint"
+                        android:layout_marginTop="12dp"
+                        android:autoLink="web"
+                        android:textColor="@color/vv_text"
+                        android:textIsSelectable="true"
+                        android:textSize="15sp" />
+                </LinearLayout>
+            </com.vvremote.android.ui.MaxWidthLayout>
+        </FrameLayout>
+    </ScrollView>
+</LinearLayout>

@@ -1,0 +1,22 @@
+// 与上游 moonlight-android v12.2 用同一个版本的 Android Gradle 插件。
+plugins {
+    id 'com.android.application' version '9.4.0' apply false
+    id 'com.android.library' version '9.4.0' apply false
+}
+
+// 版本号取仓库根目录 Cargo.toml 里的工作区版本（[workspace.package] version），
+// versionCode = 主版本 × 1000000 + 次版本 × 1000 + 修订号（例如 0.2.0 → 2000）。
+def workspaceVersion = {
+    def text = rootProject.file('../Cargo.toml').getText('UTF-8')
+    def m = text =~ /(?ms)^\[workspace\.package\].*?^version\s*=\s*"([0-9]+)\.([0-9]+)\.([0-9]+)"/
+    if (!m.find()) {
+        throw new GradleException('读不到 Cargo.toml 里的工作区版本号')
+    }
+    return [m.group(1) as int, m.group(2) as int, m.group(3) as int]
+}()
+ext.vvVersionName = workspaceVersion.join('.')
+ext.vvVersionCode = workspaceVersion[0] * 1000000 + workspaceVersion[1] * 1000 + workspaceVersion[2]
+ext.vvCompileSdk = 37
+ext.vvTargetSdk = 36
+ext.vvMinSdk = 21
+ext.vvNdkVersion = '29.0.14206865'

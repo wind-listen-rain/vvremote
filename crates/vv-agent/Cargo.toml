@@ -1,0 +1,47 @@
+[package]
+name = "vv-agent"
+description = "vv远程：连接代理（被控端 host / 主控端 connect）"
+license = "GPL-3.0-only"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "vv"
+path = "src/bin/vv.rs"
+
+[dependencies]
+vv-proto = { path = "../vv-proto" }
+iroh.workspace = true
+noq-proto.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+rand.workspace = true
+bytes.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+reqwest.workspace = true
+socket2.workspace = true
+# iroh 让 reqwest 启用了 rustls-no-provider，需要我们自己安装加密后端（ring 本来就已被 iroh 使用）。
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
+n0-future = "0.3"
+spake2.workspace = true
+blake3.workspace = true
+# 麦克风的 Opus 编解码：libopus 1.3.1 用 c2rust 机械翻译成的纯 Rust（不用编 C、不要 cmake），
+# 电脑版和安卓共用。BSD-3-Clause 许可。
+unsafe-libopus = "0.2"
+
+# 传文件：查磁盘剩余空间（statvfs）、给收到的文件加隔离属性（macOS 的 setxattr）。tokio 等已经带进来了这个库。
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+vv-server = { path = "../vv-server" }
+

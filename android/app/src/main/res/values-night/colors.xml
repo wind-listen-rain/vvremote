@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="vv_accent">#FF6FA6FF</color>
+    <color name="vv_accent_light">#FF408EFF</color>
+    <color name="vv_bg">#FF121418</color>
+    <color name="vv_card">#FF1E2128</color>
+    <color name="vv_text">#FFE8EAEE</color>
+    <color name="vv_text_secondary">#FFA3A9B5</color>
+    <color name="vv_divider">#FF2E323B</color>
+    <color name="vv_warning">#FFFFB74D</color>
+    <color name="vv_error">#FFEF5350</color>
+    <color name="vv_good">#FF81C784</color>
+    <color name="vv_accent_soft">#FF1F2A3D</color>
+    <color name="vv_warning_bg">#FF3A2E1C</color>
+    <color name="vv_code_bg">#FF262A32</color>
+</resources>

@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 由 crates/vv-desktop/examples/make_icon.rs 生成，不要手改。 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:pathData="M33.84,45.72 L41.76,64.44 L49.68,45.72"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeAlpha="1.00"
+        android:strokeWidth="5.76"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+    <path
+        android:pathData="M58.32,45.72 L66.24,64.44 L74.16,45.72"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeAlpha="0.58"
+        android:strokeWidth="5.76"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+</vector>

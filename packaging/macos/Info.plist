@@ -1,0 +1,63 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  vv远程.app 的 Info.plist 模板。scripts/package-mac.sh 把 @VERSION@ 换成根 Cargo.toml 里
+  [workspace.package] 的版本号后放进应用包。
+-->
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>zh_CN</string>
+	<key>CFBundleName</key>
+	<string>vv远程</string>
+	<key>CFBundleDisplayName</key>
+	<string>vv远程</string>
+	<!-- 与 platform/macos.rs 里开机自启用的 LaunchAgent 标签一致。 -->
+	<key>CFBundleIdentifier</key>
+	<string>com.vvremote.desktop</string>
+	<key>CFBundleExecutable</key>
+	<string>vvremote</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleShortVersionString</key>
+	<string>@VERSION@</string>
+	<key>CFBundleVersion</key>
+	<string>@VERSION@</string>
+	<!--
+	  vvremote 本身编译出来的最低要求是 macOS 11.0（otool -l 的 LC_BUILD_VERSION minos），
+	  但随附的 Moonlight 6.2.0 要求 13.0，低于 13 的系统上本程序没有用处，所以写 13.0。
+	-->
+	<key>LSMinimumSystemVersion</key>
+	<string>13.0</string>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.utilities</string>
+	<key>NSPrincipalClass</key>
+	<string>NSApplication</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSHumanReadableCopyright</key>
+	<string>以 GNU GPL 第 3 版许可证开源</string>
+	<!--
+	  本地网络权限（macOS 15 起需要用户同意）：连接库会尝试与同一局域网里的对方电脑直接连接；
+	  另外 Moonlight 是由本程序直接启动的子进程，系统一般把子进程的权限请求算在“负责进程”
+	  （也就是 vv远程）名下；Moonlight 自己的 Info.plist 里声明了下面这项和 _nvstream._tcp 服务，
+	  这里照样声明。
+	-->
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>vv远程 需要访问本地网络，才能与同一网络里的另一台电脑直接连接，并显示远程画面。</string>
+	<!--
+	  麦克风权限：控制远程电脑时，用户打开“麦克风”后采集本机麦克风，把声音送到对方电脑的虚拟麦克风。
+	  第一次打开时系统会弹授权框（临时签名的应用每次升级后可能要重新授权）。
+	-->
+	<key>NSMicrophoneUsageDescription</key>
+	<string>vv远程 需要使用麦克风，才能在你打开“麦克风”后，把你说的话送到正在控制的那台电脑上。</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_nvstream._tcp</string>
+	</array>
+</dict>
+</plist>

@@ -1,0 +1,13 @@
+[package]
+name = "vv-winres"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+
+[dependencies]
+# 只要 std（读写文件），不要 images：图标直接用现成的 .ico，不需要缩放图片的依赖。
+editpe = { version = "=0.2.4", default-features = false, features = ["std"] }
+
+# 独立的小工具，不属于根工作区（只在 Mac 上给 Windows 程序写资源，不参与 cargo build --workspace）。
+[workspace]

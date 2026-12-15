@@ -1,0 +1,11 @@
+# Gradle 和 Android 的构建产物
+.gradle/
+build/
+.cxx/
+.externalNativeBuild/
+local.properties
+*.iml
+.idea/
+captures/
+# Rust 编出的 libvv_android.so（由 scripts/build-android.sh 生成）
+vvlink/src/main/jniLibs/

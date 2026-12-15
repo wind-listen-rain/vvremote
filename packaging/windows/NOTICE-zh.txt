@@ -1,0 +1,39 @@
+本软件包中各部分的来源与许可证
+================================
+
+1. vv远程（vvremote.exe，以及 tools 文件夹里的 vv.exe、vv-bench.exe）
+   许可证：GNU GPL 第 3 版（见 GPL-3.0.txt）。
+   tools\vv-server.exe 的许可证是 GNU AGPL 第 3 版（见 AGPL-3.0.txt）。
+   vvremote.exe 里还包含会合服务器 vv-server 的代码（“把这台电脑当服务器”功能用），这一部分的
+   许可证是 GNU AGPL 第 3 版；两者都是 vv远程 项目自己的代码，按 GPL 第 3 版第 13 条合在一个程序里分发。
+   源码：见项目仓库。其中 vendor/iroh 是 iroh 1.5.0（MIT 或 Apache-2.0）的副本，
+   带一处修改，修改内容在仓库的 Cargo.toml 和 docs/技术说明.md 中有说明。
+   麦克风功能用到的两个第三方库静态链接在程序里（都未经修改）：
+   - cpal 0.18（声卡的采集和播放），许可证 Apache-2.0，https://github.com/RustAudio/cpal
+   - unsafe-libopus 0.2（Opus 编解码，由 libopus 1.3.1 机械翻译成的 Rust），许可证 BSD-3-Clause，
+     https://github.com/DCNick3/unsafe-libopus ；libopus 本身也是 BSD-3-Clause，
+     版权归 Xiph.Org Foundation、Skype Limited 等，见 https://opus-codec.org/license/
+
+2. Sunshine（sunshine 文件夹，未经修改的官方发布包）
+   版本：v2026.914.233613，文件 Sunshine-Windows-AMD64-lite.zip
+   SHA-256：233008e46f4c0e501a586cbfd6c4fd4a4c0d414a0b5fc7f13c070eb92ec3824b
+   许可证：GNU GPL 第 3 版（见 GPL-3.0.txt）。
+   项目主页与对应源码：https://github.com/SunshineStream/Sunshine
+   （该版本的源码在标签 v2026.914.233613 下，含子模块）。
+   Sunshine 内部静态链接了 FFmpeg、Boost、OpenSSL 等第三方库，它们各自的许可证声明
+   见 Sunshine 源码仓库。
+
+3. Moonlight（moonlight 文件夹，未经修改的官方发布包）
+   版本：6.2.0，文件 MoonlightPortable-x64-6.2.0.zip
+   SHA-256：6f91d268b41ed5ca8066d9d7578dc403b8db190991ff48f00b1700465f8f7ebf
+   许可证：GNU GPL 第 3 版（见 GPL-3.0.txt）。
+   项目主页：https://github.com/moonlight-stream/moonlight-qt
+   对应源码：该版本发布页上的 MoonlightSrc-6.2.0.tar.gz
+   （https://github.com/moonlight-stream/moonlight-qt/releases/tag/v6.2.0）。
+   Moonlight 附带了 Qt 6（LGPL）、FFmpeg、SDL、libplacebo、dav1d、Opus、OpenSSL 等
+   第三方库的动态链接库，它们各自的许可证声明见 Moonlight 源码仓库。
+
+如果你无法从上述地址取得 Sunshine 或 Moonlight 对应版本的源码，可以向 vv远程 的
+发布者索取。
+
+说明：以上第三方库的清单没有逐项核对，正式公开发布前需要补全各库的许可证全文。

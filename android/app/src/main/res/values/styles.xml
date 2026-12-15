@@ -1,0 +1,89 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="VvThemeBase" parent="@android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:colorPrimary">@color/vv_accent</item>
+        <item name="android:colorPrimaryDark">@color/vv_bg</item>
+        <item name="android:colorAccent">@color/vv_accent</item>
+        <item name="android:windowBackground">@color/vv_bg</item>
+        <item name="android:statusBarColor">@color/vv_bg</item>
+        <item name="android:navigationBarColor">@color/vv_bg</item>
+        <item name="android:textColorPrimary">@color/vv_text</item>
+        <item name="android:textColorSecondary">@color/vv_text_secondary</item>
+    </style>
+
+    <style name="VvTheme" parent="VvThemeBase" />
+
+    <style name="VvDialog" parent="@android:style/Theme.Material.Light.Dialog.Alert">
+        <item name="android:colorAccent">@color/vv_accent</item>
+    </style>
+
+    <style name="VvCard">
+        <item name="android:layout_width">match_parent</item>
+        <item name="android:layout_height">wrap_content</item>
+        <item name="android:background">@drawable/vv_card</item>
+        <item name="android:padding">@dimen/vv_card_padding</item>
+        <item name="android:orientation">vertical</item>
+    </style>
+
+    <style name="VvCardTitle">
+        <item name="android:layout_width">match_parent</item>
+        <item name="android:layout_height">wrap_content</item>
+        <item name="android:textSize">20sp</item>
+        <item name="android:textStyle">bold</item>
+        <item name="android:textColor">@color/vv_text</item>
+    </style>
+
+    <style name="VvHint">
+        <item name="android:layout_width">match_parent</item>
+        <item name="android:layout_height">wrap_content</item>
+        <item name="android:textSize">14sp</item>
+        <item name="android:textColor">@color/vv_text_secondary</item>
+        <item name="android:lineSpacingMultiplier">1.15</item>
+    </style>
+
+    <style name="VvPrimaryButton" parent="@android:style/Widget.Material.Button.Colored">
+        <item name="android:minHeight">52dp</item>
+        <item name="android:textSize">17sp</item>
+    </style>
+
+    <style name="VvTextButton" parent="@android:style/Widget.Material.Button.Borderless.Colored">
+        <item name="android:minHeight">48dp</item>
+        <item name="android:textSize">16sp</item>
+    </style>
+
+    <!-- 服务器设置的“三选一”选项 -->
+    <style name="VvChoice">
+        <item name="android:layout_width">match_parent</item>
+        <item name="android:layout_height">wrap_content</item>
+        <item name="android:layout_marginTop">10dp</item>
+        <item name="android:background">@drawable/vv_choice_bg</item>
+        <item name="android:clickable">true</item>
+        <item name="android:focusable">true</item>
+        <item name="android:gravity">center_vertical</item>
+        <item name="android:minHeight">64dp</item>
+        <item name="android:orientation">horizontal</item>
+        <item name="android:paddingStart">12dp</item>
+        <item name="android:paddingTop">12dp</item>
+        <item name="android:paddingEnd">16dp</item>
+        <item name="android:paddingBottom">12dp</item>
+    </style>
+
+    <style name="VvChoiceTitle">
+        <item name="android:layout_width">match_parent</item>
+        <item name="android:layout_height">wrap_content</item>
+        <item name="android:textSize">17sp</item>
+        <item name="android:textStyle">bold</item>
+        <item name="android:textColor">@color/vv_text</item>
+    </style>
+
+    <!-- 连接码文字：等宽、可选中、浅灰底 -->
+    <style name="VvCodeText">
+        <item name="android:layout_width">match_parent</item>
+        <item name="android:layout_height">wrap_content</item>
+        <item name="android:background">@drawable/vv_code_bg</item>
+        <item name="android:fontFamily">monospace</item>
+        <item name="android:padding">12dp</item>
+        <item name="android:textColor">@color/vv_text</item>
+        <item name="android:textSize">15sp</item>
+    </style>
+</resources>

@@ -1,0 +1,15 @@
+[package]
+name = "vv-proto"
+description = "vv远程：代理与会合服务器共用的消息与分帧格式"
+license = "GPL-3.0-only"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+iroh-base.workspace = true
+serde.workspace = true
+bytes.workspace = true
+blake3.workspace = true
+serde_json.workspace = true

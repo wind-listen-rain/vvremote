@@ -1,0 +1,375 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 服务器与本机设置：服务器三选一（扫二维码 / 粘贴连接码 / 手动填写），以及本机名称、最高码率、最高帧率、新版本检查。 -->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/root"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:orientation="vertical">
+
+    <include layout="@layout/vv_header" />
+
+    <ScrollView
+        android:id="@+id/scroll"
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1">
+
+        <FrameLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content">
+
+            <com.vvremote.android.ui.MaxWidthLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_gravity="center_horizontal"
+                android:maxWidth="@dimen/vv_content_max_width"
+                android:orientation="vertical"
+                android:padding="@dimen/vv_page_padding">
+
+                <LinearLayout style="@style/VvCard">
+
+                    <TextView style="@style/VvCardTitle" android:text="服务器" />
+
+                    <TextView
+                        android:id="@+id/server_current"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="8dp"
+                        android:textColor="@color/vv_text"
+                        android:textSize="15sp"
+                        android:visibility="gone" />
+
+                    <TextView
+                        android:id="@+id/server_intro"
+                        style="@style/VvHint"
+                        android:layout_marginTop="8dp" />
+
+                    <LinearLayout
+                        android:id="@+id/choice_scan"
+                        style="@style/VvChoice">
+
+                        <RadioButton
+                            android:id="@+id/choice_scan_radio"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:clickable="false"
+                            android:focusable="false"
+                            android:importantForAccessibility="no" />
+
+                        <LinearLayout
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_marginStart="4dp"
+                            android:layout_weight="1"
+                            android:orientation="vertical">
+
+                            <TextView
+                                style="@style/VvChoiceTitle"
+                                android:text="扫二维码（推荐）" />
+
+                            <TextView
+                                style="@style/VvHint"
+                                android:layout_marginTop="2dp"
+                                android:text="在提供服务器的那台电脑上打开 vv远程，点“添加设备”，用这台平板的摄像头扫它显示的二维码。" />
+                        </LinearLayout>
+                    </LinearLayout>
+
+                    <LinearLayout
+                        android:id="@+id/panel_scan"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:orientation="vertical"
+                        android:paddingStart="8dp"
+                        android:paddingTop="12dp"
+                        android:paddingEnd="8dp"
+                        android:visibility="gone">
+
+                        <Button
+                            android:id="@+id/scan_button"
+                            style="@style/VvPrimaryButton"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:text="打开摄像头扫码" />
+
+                        <TextView
+                            style="@style/VvHint"
+                            android:layout_marginTop="8dp"
+                            android:text="会请你允许 vv远程 使用摄像头，只在扫码时用。没有摄像头或者不想给权限，可以改用“粘贴连接码”。" />
+                    </LinearLayout>
+
+                    <LinearLayout
+                        android:id="@+id/choice_paste"
+                        style="@style/VvChoice">
+
+                        <RadioButton
+                            android:id="@+id/choice_paste_radio"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:clickable="false"
+                            android:focusable="false"
+                            android:importantForAccessibility="no" />
+
+                        <LinearLayout
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_marginStart="4dp"
+                            android:layout_weight="1"
+                            android:orientation="vertical">
+
+                            <TextView
+                                style="@style/VvChoiceTitle"
+                                android:text="粘贴连接码" />
+
+                            <TextView
+                                style="@style/VvHint"
+                                android:layout_marginTop="2dp"
+                                android:text="对方发给你一串以 VV1 开头的文字（可以用微信、QQ 等从电脑发到这台平板上），把它粘贴进来。" />
+                        </LinearLayout>
+                    </LinearLayout>
+
+                    <LinearLayout
+                        android:id="@+id/panel_paste"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:orientation="vertical"
+                        android:paddingStart="8dp"
+                        android:paddingTop="12dp"
+                        android:paddingEnd="8dp"
+                        android:visibility="gone">
+
+                        <LinearLayout
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:gravity="center_vertical"
+                            android:orientation="horizontal">
+
+                            <TextView
+                                style="@style/VvHint"
+                                android:layout_width="0dp"
+                                android:layout_weight="1"
+                                android:labelFor="@+id/join_input"
+                                android:text="连接码（也可以连同前后的文字一起粘贴）" />
+
+                            <Button
+                                android:id="@+id/paste_button"
+                                style="@style/VvTextButton"
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:text="粘贴" />
+                        </LinearLayout>
+
+                        <EditText
+                            android:id="@+id/join_input"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:fontFamily="monospace"
+                            android:gravity="top|start"
+                            android:hint="VV1…"
+                            android:importantForAutofill="no"
+                            android:inputType="textMultiLine|textNoSuggestions|textVisiblePassword"
+                            android:minLines="3"
+                            android:textSize="15sp" />
+
+                        <TextView
+                            android:id="@+id/join_status"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="4dp"
+                            android:textSize="15sp"
+                            android:visibility="gone" />
+
+                        <Button
+                            android:id="@+id/join_use"
+                            style="@style/VvPrimaryButton"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="12dp"
+                            android:enabled="false"
+                            android:text="使用这台服务器" />
+                    </LinearLayout>
+
+                    <LinearLayout
+                        android:id="@+id/choice_manual"
+                        style="@style/VvChoice">
+
+                        <RadioButton
+                            android:id="@+id/choice_manual_radio"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:clickable="false"
+                            android:focusable="false"
+                            android:importantForAccessibility="no" />
+
+                        <LinearLayout
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_marginStart="4dp"
+                            android:layout_weight="1"
+                            android:orientation="vertical">
+
+                            <TextView
+                                style="@style/VvChoiceTitle"
+                                android:text="手动填写" />
+
+                            <TextView
+                                style="@style/VvHint"
+                                android:layout_marginTop="2dp"
+                                android:text="自己在云主机上部署了 vv-server 的人用：填服务器地址和访问密钥。" />
+                        </LinearLayout>
+                    </LinearLayout>
+
+                    <LinearLayout
+                        android:id="@+id/panel_manual"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:orientation="vertical"
+                        android:paddingStart="8dp"
+                        android:paddingTop="12dp"
+                        android:paddingEnd="8dp"
+                        android:visibility="gone">
+
+                        <TextView style="@style/VvHint" android:text="服务器地址" />
+
+                        <EditText
+                            android:id="@+id/server"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:hint="例如 203.0.113.10 或 203.0.113.10:7843"
+                            android:importantForAutofill="no"
+                            android:inputType="textUri"
+                            android:singleLine="true" />
+
+                        <TextView
+                            style="@style/VvHint"
+                            android:layout_marginTop="12dp"
+                            android:text="访问密钥（服务器没设置就留空）" />
+
+                        <EditText
+                            android:id="@+id/access_key"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:importantForAutofill="no"
+                            android:inputType="textPassword"
+                            android:singleLine="true" />
+
+                        <CheckBox
+                            android:id="@+id/show_key"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:text="显示访问密钥" />
+
+                        <Button
+                            android:id="@+id/manual_save"
+                            style="@style/VvPrimaryButton"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="8dp"
+                            android:text="保存服务器" />
+                    </LinearLayout>
+                </LinearLayout>
+
+                <Space
+                    android:layout_width="match_parent"
+                    android:layout_height="@dimen/vv_card_gap" />
+
+                <LinearLayout style="@style/VvCard">
+
+                    <TextView style="@style/VvCardTitle" android:text="本机" />
+
+                    <TextView
+                        style="@style/VvHint"
+                        android:layout_marginTop="12dp"
+                        android:text="本机名称（对方的“已信任设备”里显示）" />
+
+                    <EditText
+                        android:id="@+id/device_name"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:importantForAutofill="no"
+                        android:inputType="text"
+                        android:singleLine="true" />
+
+                    <TextView
+                        style="@style/VvHint"
+                        android:layout_marginTop="12dp"
+                        android:text="最高码率（Mbps，按测速自动选择，不超过它）" />
+
+                    <EditText
+                        android:id="@+id/max_mbps"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:importantForAutofill="no"
+                        android:inputType="number"
+                        android:maxLength="3"
+                        android:singleLine="true" />
+
+                    <TextView
+                        style="@style/VvHint"
+                        android:layout_marginTop="12dp"
+                        android:text="最高帧率" />
+
+                    <RadioGroup
+                        android:id="@+id/max_fps"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:orientation="vertical">
+
+                        <RadioButton
+                            android:id="@+id/fps_60"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:text="60 帧（推荐：画面更清楚，也更省电）" />
+
+                        <RadioButton
+                            android:id="@+id/fps_120"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:text="120 帧（动作更跟手；同样的网速下画面会糊一些，更费电）" />
+                    </RadioGroup>
+
+                    <TextView
+                        android:id="@+id/fps_note"
+                        style="@style/VvHint"
+                        android:visibility="gone" />
+
+                    <CheckBox
+                        android:id="@+id/auto_update"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="12dp"
+                        android:text="自动检查新版本" />
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:gravity="center_vertical"
+                        android:orientation="horizontal">
+
+                        <Button
+                            android:id="@+id/check_update"
+                            style="@style/VvTextButton"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:text="检查更新" />
+
+                        <TextView
+                            android:id="@+id/update_status"
+                            style="@style/VvHint"
+                            android:layout_width="0dp"
+                            android:layout_weight="1"
+                            android:layout_marginStart="8dp" />
+                    </LinearLayout>
+
+                    <TextView
+                        style="@style/VvHint"
+                        android:text="只是去取一个公开的小文件，看看有没有新版本，不发送任何信息；有新版本时只提醒，不会自动下载安装。" />
+
+                    <TextView
+                        style="@style/VvHint"
+                        android:layout_marginTop="8dp"
+                        android:text="这几项改了自动保存。" />
+                </LinearLayout>
+            </com.vvremote.android.ui.MaxWidthLayout>
+        </FrameLayout>
+    </ScrollView>
+</LinearLayout>

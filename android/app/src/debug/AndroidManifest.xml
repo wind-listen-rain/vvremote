@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 只合并进调试版：不串流也能看悬浮层的预览界面（发布版里没有）。 -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <activity
+            android:name=".debug.OverlayPreviewActivity"
+            android:exported="true"
+            android:launchMode="singleTop"
+            android:theme="@style/StreamTheme"
+            android:resizeableActivity="true"
+            android:configChanges="mcc|mnc|touchscreen|keyboard|keyboardHidden|navigation|screenLayout|fontScale|uiMode|orientation|screenSize|smallestScreenSize|layoutDirection" />
+    </application>
+</manifest>

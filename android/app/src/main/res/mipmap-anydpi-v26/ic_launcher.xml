@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 由 crates/vv-desktop/examples/make_icon.rs 生成，不要手改。 -->
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background android:drawable="@drawable/vv_icon_background" />
+    <foreground android:drawable="@drawable/vv_icon_foreground" />
+    <monochrome android:drawable="@drawable/vv_icon_foreground" />
+</adaptive-icon>

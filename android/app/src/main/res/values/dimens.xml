@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <dimen name="vv_page_padding">16dp</dimen>
+    <dimen name="vv_card_padding">20dp</dimen>
+    <dimen name="vv_card_gap">16dp</dimen>
+    <!-- 内容的最大宽度：大屏上不把手机界面拉宽 -->
+    <dimen name="vv_content_max_width">640dp</dimen>
+    <dimen name="vv_wide_max_width">1200dp</dimen>
+    <dimen name="vv_connect_max_width">600dp</dimen>
+</resources>

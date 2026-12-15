@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 窄屏（手机、平板竖屏）：一列，限制最大宽度并居中。 -->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/root"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:orientation="vertical">
+
+    <include layout="@layout/vv_header" />
+
+    <ScrollView
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1"
+        android:fillViewport="true">
+
+        <com.vvremote.android.ui.MaxWidthLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_gravity="center_horizontal"
+            android:maxWidth="@dimen/vv_content_max_width"
+            android:orientation="vertical"
+            android:padding="@dimen/vv_page_padding">
+
+            <include layout="@layout/vv_card_update" />
+
+            <include layout="@layout/vv_card_connect" />
+
+            <Space
+                android:layout_width="match_parent"
+                android:layout_height="@dimen/vv_card_gap" />
+
+            <include layout="@layout/vv_card_recent" />
+        </com.vvremote.android.ui.MaxWidthLayout>
+    </ScrollView>
+</LinearLayout>

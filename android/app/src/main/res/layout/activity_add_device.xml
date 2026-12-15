@@ -1,0 +1,114 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 添加设备：让别的设备也用这台服务器（二维码、连接码文字、复制、分享、安全提示）。与电脑版的“添加设备”同一套说法。 -->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/root"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:orientation="vertical">
+
+    <include layout="@layout/vv_header" />
+
+    <ScrollView
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1">
+
+        <FrameLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content">
+
+            <com.vvremote.android.ui.MaxWidthLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_gravity="center_horizontal"
+                android:maxWidth="@dimen/vv_content_max_width"
+                android:orientation="vertical"
+                android:padding="@dimen/vv_page_padding">
+
+                <LinearLayout style="@style/VvCard">
+
+                    <TextView style="@style/VvCardTitle" android:text="让别的设备也用这台服务器" />
+
+                    <TextView
+                        android:id="@+id/add_intro"
+                        style="@style/VvHint"
+                        android:layout_marginTop="8dp"
+                        android:text="在另一台设备上打开 vv远程：电脑选“我有连接码”，把下面这串文字粘贴进去；手机和平板可以直接扫这个二维码。" />
+
+                    <TextView
+                        android:id="@+id/add_server"
+                        style="@style/VvHint"
+                        android:layout_marginTop="8dp"
+                        android:textColor="@color/vv_text" />
+
+                    <ImageView
+                        android:id="@+id/add_qr"
+                        android:layout_width="260dp"
+                        android:layout_height="260dp"
+                        android:layout_gravity="center_horizontal"
+                        android:layout_marginTop="16dp"
+                        android:background="@drawable/vv_qr_bg"
+                        android:contentDescription="连接码的二维码"
+                        android:padding="4dp"
+                        android:scaleType="fitCenter" />
+
+                    <TextView
+                        style="@style/VvHint"
+                        android:layout_marginTop="16dp"
+                        android:text="连接码" />
+
+                    <TextView
+                        android:id="@+id/add_code"
+                        style="@style/VvCodeText"
+                        android:layout_marginTop="4dp"
+                        android:textIsSelectable="true" />
+
+                    <TextView
+                        android:id="@+id/add_error"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="12dp"
+                        android:textColor="@color/vv_error"
+                        android:textSize="15sp"
+                        android:visibility="gone" />
+
+                    <LinearLayout
+                        android:id="@+id/add_buttons"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="12dp"
+                        android:orientation="horizontal">
+
+                        <Button
+                            android:id="@+id/add_copy"
+                            style="@style/VvPrimaryButton"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:paddingStart="24dp"
+                            android:paddingEnd="24dp"
+                            android:text="复制连接码" />
+
+                        <Button
+                            android:id="@+id/add_share"
+                            style="@style/VvTextButton"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_marginStart="8dp"
+                            android:text="分享…" />
+                    </LinearLayout>
+                </LinearLayout>
+
+                <TextView
+                    android:id="@+id/add_safety"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="@dimen/vv_card_gap"
+                    android:background="@drawable/vv_notice_bg"
+                    android:lineSpacingMultiplier="1.15"
+                    android:padding="16dp"
+                    android:textColor="@color/vv_warning"
+                    android:textSize="15sp" />
+            </com.vvremote.android.ui.MaxWidthLayout>
+        </FrameLayout>
+    </ScrollView>
+</LinearLayout>

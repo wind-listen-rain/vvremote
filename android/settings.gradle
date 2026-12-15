@@ -1,0 +1,28 @@
+// vv远程 安卓应用的 Gradle 工程根目录。
+//
+// 三个模块：
+//   :app       应用本体（包名 com.vvremote.android）：我们的界面、会话编排、调用上游类的胶水代码；
+//   :moonlight 上游 moonlight-android（v12.2）的源码，原样放在 moonlight-android/ 下，
+//              这里只是把它当作一个库模块来编译（构建脚本是我们写的，上游自己的 build.gradle 不参与构建）；
+//   :vvlink    与上游无关的部分：VvBridge（调用 Rust 的 libvv_android.so）、设置与最近连接、日志。
+//
+// 说明见 UPSTREAM.md。
+pluginManagement {
+    repositories {
+        google()
+        mavenCentral()
+        gradlePluginPortal()
+    }
+}
+
+dependencyResolutionManagement {
+    repositories {
+        google()
+        mavenCentral()
+        // 上游依赖 com.github.cgutman:ShieldControllerExtensions 在 jitpack 上。
+        maven { url 'https://jitpack.io' }
+    }
+}
+
+rootProject.name = 'vvremote-android'
+include ':app', ':moonlight', ':vvlink'

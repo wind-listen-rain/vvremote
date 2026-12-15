@@ -1,0 +1,104 @@
+// :app：vv远程 应用本体（包名 com.vvremote.android）。
+// 我们的界面、会话编排（session/）和直接调用上游类的胶水代码（glue/）都在这里；上游源码在 :moonlight。
+plugins {
+    id 'com.android.application'
+}
+
+// 发布版签名：密钥在本机 ~/.vv-tools/android/keystore/（不进仓库），由 scripts/build-android.sh 经环境变量传进来。
+def ks = System.getenv('VV_ANDROID_KEYSTORE')
+def ksPassFile = System.getenv('VV_ANDROID_KEYSTORE_PASS_FILE')
+
+android {
+    namespace 'com.vvremote.android'
+    compileSdk rootProject.ext.vvCompileSdk
+    ndkVersion rootProject.ext.vvNdkVersion
+
+    defaultConfig {
+        applicationId 'com.vvremote.android'
+        minSdk rootProject.ext.vvMinSdk
+        targetSdk rootProject.ext.vvTargetSdk
+        versionName rootProject.ext.vvVersionName
+        versionCode rootProject.ext.vvVersionCode
+
+        ndk {
+            abiFilters 'arm64-v8a'
+        }
+    }
+
+    signingConfigs {
+        if (ks != null && ksPassFile != null) {
+            release {
+                def pass = new File(ksPassFile).getText('UTF-8').trim()
+                storeFile file(ks)
+                storePassword pass
+                keyAlias 'vvremote'
+                keyPassword pass
+            }
+        }
+    }
+
+    buildFeatures {
+        buildConfig = true
+    }
+
+    buildTypes {
+        debug {
+            // 调试版与发布版同一个包名（不并存），便于在模拟器上用同一份数据目录对照。
+        }
+        release {
+            minifyEnabled true
+            shrinkResources true
+            // 上游 Moonlight 的规则（含 -dontobfuscate：不改名，便于看崩溃堆栈）原样引用
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro',
+                    '../moonlight-android/app/proguard-rules.pro'
+            if (ks != null && ksPassFile != null) {
+                signingConfig signingConfigs.release
+            }
+        }
+    }
+
+    compileOptions {
+        encoding 'UTF-8'
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+        coreLibraryDesugaringEnabled true
+    }
+
+    packaging {
+        resources {
+            // BouncyCastle 带了重复的 LICENSE.md（与上游相同的处理）
+            excludes += '/META-INF/*.md'
+        }
+        jniLibs {
+            // .so 在 APK 里压缩存放（安装时解压）：下载的 APK 小得多
+            useLegacyPackaging = true
+        }
+    }
+
+    testOptions {
+        unitTests {
+            // 单元测试里用到的安卓类（如 android.util.Log）返回默认值，不抛异常
+            returnDefaultValues = true
+        }
+    }
+
+    lint {
+        disable 'MissingTranslation'
+        // 上游代码的 lint 问题不在这里处理
+        checkDependencies false
+        abortOnError false
+    }
+}
+
+dependencies {
+    implementation project(':moonlight')
+    implementation project(':vvlink')
+    coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.1.5'
+
+    // 扫二维码、生成二维码（连接码）：ZXing core（https://github.com/zxing/zxing），Apache-2.0，
+    // 纯 Java、不依赖谷歌服务、不带别的依赖。扫码界面是我们自己用系统相机接口写的（ui/ScanActivity），没用现成的界面库。
+    implementation 'com.google.zxing:core:3.5.3'
+
+    // 只用于电脑上跑的单元测试（不进 APK）：JUnit 4（EPL-1.0）。
+    testImplementation 'junit:junit:4.13.2'
+}

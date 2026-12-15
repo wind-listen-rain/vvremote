@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 扫码界面上的提示条（画面上总是浅底深字，不随深色模式变） -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+    <solid android:color="#F2FFF4E5" />
+    <corners android:radius="12dp" />
+</shape>

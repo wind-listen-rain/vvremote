@@ -1,0 +1,111 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  vv远程 的应用清单。上游 Moonlight 的清单（moonlight-android/app/src/main/AndroidManifest.xml）原样作为库清单合并进来，
+  这里用 tools: 标记关掉或改掉上游的入口和组件，上游的清单文件本身不改。
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <!-- 上游为电视频道申请的权限：我们不做电视频道 -->
+    <uses-permission android:name="com.android.providers.tv.permission.READ_EPG_DATA" tools:node="remove" />
+    <uses-permission android:name="com.android.providers.tv.permission.WRITE_EPG_DATA" tools:node="remove" />
+    <!-- 上游 mDNS 发现电脑用的：我们只经 127.0.0.1 上的隧道连接 -->
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" tools:node="remove" />
+
+    <!-- 扫二维码（连接码）用。只在用户点“扫二维码”时才申请；没有摄像头的设备也能装（下面都标为非必需）。 -->
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
+    <uses-feature android:name="android.hardware.camera.any" android:required="false" />
+    <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />
+
+    <!--
+      麦克风（把平板的声音送到对方电脑的虚拟麦克风）。只在串流界面里打开“麦克风”时才申请；只在串流界面在前台时录音，
+      所以前台服务的类型不用改。没有麦克风的设备也能装。
+    -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-feature android:name="android.hardware.microphone" android:required="false" />
+
+    <application
+        android:name=".VvApplication"
+        android:label="@string/app_name"
+        android:icon="@mipmap/ic_launcher"
+        android:allowBackup="false"
+        android:fullBackupContent="false"
+        android:dataExtractionRules="@xml/vv_data_extraction_rules"
+        tools:remove="android:banner,android:isGame,android:appCategory"
+        tools:replace="android:allowBackup,android:fullBackupContent,android:dataExtractionRules"
+        tools:targetApi="31">
+
+        <activity
+            android:name=".ui.MainActivity"
+            android:exported="true"
+            android:launchMode="singleTop"
+            android:theme="@style/VvTheme"
+            android:resizeableActivity="true"
+            android:windowSoftInputMode="adjustResize"
+            android:configChanges="mcc|mnc|touchscreen|keyboard|keyboardHidden|navigation|screenLayout|fontScale|uiMode|orientation|screenSize|smallestScreenSize|layoutDirection">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <activity
+            android:name=".ui.ConnectActivity"
+            android:exported="false"
+            android:theme="@style/VvTheme"
+            android:resizeableActivity="true"
+            android:launchMode="singleTop"
+            android:configChanges="mcc|mnc|touchscreen|keyboard|keyboardHidden|navigation|screenLayout|fontScale|uiMode|orientation|screenSize|smallestScreenSize|layoutDirection" />
+
+        <activity
+            android:name=".ui.AboutActivity"
+            android:exported="false"
+            android:theme="@style/VvTheme"
+            android:resizeableActivity="true"
+            android:configChanges="mcc|mnc|touchscreen|keyboard|keyboardHidden|navigation|screenLayout|fontScale|uiMode|orientation|screenSize|smallestScreenSize|layoutDirection" />
+
+        <activity
+            android:name=".ui.ServerActivity"
+            android:exported="false"
+            android:theme="@style/VvTheme"
+            android:resizeableActivity="true"
+            android:windowSoftInputMode="adjustResize"
+            android:configChanges="mcc|mnc|touchscreen|keyboard|keyboardHidden|navigation|fontScale|uiMode|layoutDirection" />
+
+        <!-- 扫码：横竖屏切换时自己调整画面方向，不重建（免得重新打开摄像头） -->
+        <activity
+            android:name=".ui.ScanActivity"
+            android:exported="false"
+            android:theme="@style/VvTheme"
+            android:resizeableActivity="true"
+            android:configChanges="mcc|mnc|touchscreen|keyboard|keyboardHidden|navigation|screenLayout|fontScale|uiMode|orientation|screenSize|smallestScreenSize|layoutDirection" />
+
+        <activity
+            android:name=".ui.AddDeviceActivity"
+            android:exported="false"
+            android:theme="@style/VvTheme"
+            android:resizeableActivity="true"
+            android:configChanges="mcc|mnc|touchscreen|keyboard|keyboardHidden|navigation|screenLayout|fontScale|uiMode|orientation|screenSize|smallestScreenSize|layoutDirection" />
+
+        <!-- 上游的电脑列表不再是入口，也不对外开放 -->
+        <activity
+            android:name="com.limelight.PcView"
+            android:exported="false"
+            tools:replace="android:exported">
+            <intent-filter tools:node="removeAll" />
+        </activity>
+        <!-- 上游的桌面快捷方式跳板、电视频道海报：依赖电脑列表，去掉 -->
+        <activity android:name="com.limelight.ShortcutTrampoline" tools:node="remove" />
+        <provider android:name="com.limelight.PosterContentProvider" tools:node="remove" />
+        <!-- 上游串流设置页保留为“高级串流设置”，改个中文标题 -->
+        <activity
+            android:name="com.limelight.preferences.StreamSettings"
+            android:label="@string/advanced_settings"
+            tools:replace="android:label" />
+        <activity
+            android:name="com.limelight.preferences.AddComputerManually"
+            android:label="@string/app_name"
+            tools:replace="android:label" />
+    </application>
+</manifest>

@@ -1,0 +1,46 @@
+[workspace]
+members = [
+    "crates/vv-proto",
+    "crates/vv-server",
+    "crates/vv-agent",
+    "crates/vv-bench",
+    "crates/vv-client",
+    "crates/vv-desktop",
+    "crates/vv-android",
+]
+resolver = "3"
+
+[workspace.package]
+version = "0.4.0"
+edition = "2024"
+repository = "https://github.com/wind-listen-rain/vv"
+rust-version = "1.91"
+
+[workspace.dependencies]
+iroh = { version = "1.5.0", features = ["unstable-custom-transports"] }
+iroh-base = { version = "1.5.0", default-features = false, features = ["key"] }
+noq-proto = { version = "1.5.0", default-features = false }
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+clap = { version = "4", features = ["derive", "env"] }
+rand = "0.9"
+bytes = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+axum = "0.8"
+reqwest = { version = "0.13", default-features = false, features = ["json"] }
+blake3 = "1"
+socket2 = "0.6"
+spake2 = "0.4"
+
+[profile.release]
+debug = 1
+
+# 打了补丁的 iroh 1.5.0（只改了 vendor/iroh/src/socket/transports.rs 中 Sender::poll_send 的一个分支）：
+# 原版在 UDP 套接字暂时不可写（WouldBlock）时直接丢掉整个 transmit，突发视频帧会因此丢包；
+# 补丁改为向 noq 返回 Pending（背压）。说明见 docs/技术说明.md“对 iroh 的补丁”。
+# vendor/iroh 其余文件与 crates.io 上的 iroh 1.5.0 完全相同（MIT OR Apache-2.0）。
+[patch.crates-io]
+iroh = { path = "vendor/iroh" }

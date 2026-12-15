@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="VvThemeBase" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:colorPrimary">@color/vv_accent</item>
+        <item name="android:colorPrimaryDark">@color/vv_bg</item>
+        <item name="android:colorAccent">@color/vv_accent</item>
+        <item name="android:windowBackground">@color/vv_bg</item>
+        <item name="android:statusBarColor">@color/vv_bg</item>
+        <item name="android:navigationBarColor">@color/vv_bg</item>
+        <item name="android:textColorPrimary">@color/vv_text</item>
+        <item name="android:textColorSecondary">@color/vv_text_secondary</item>
+    </style>
+
+    <style name="VvTheme" parent="VvThemeBase" />
+
+    <style name="VvDialog" parent="@android:style/Theme.Material.Dialog.Alert">
+        <item name="android:colorAccent">@color/vv_accent</item>
+    </style>
+</resources>

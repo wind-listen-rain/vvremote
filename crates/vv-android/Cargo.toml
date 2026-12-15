@@ -1,0 +1,26 @@
+[package]
+name = "vv-android"
+description = "vv远程：安卓主控端的 JNI 薄层（Java 类 com.vvremote.android.link.VvBridge），把 vv-client 的会话交给 Java"
+license = "GPL-3.0-only"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+name = "vv_android"
+path = "src/lib.rs"
+# cdylib：安卓上打成 libvv_android.so 由 Java 加载；rlib：方便本机做单元测试。
+crate-type = ["cdylib", "rlib"]
+
+# Windows 上不需要这个 crate（工作区整体编译 Windows 版时它只是个空壳，只有句柄表），所以依赖都不在 Windows 上引入。
+[target.'cfg(not(windows))'.dependencies]
+vv-client = { path = "../vv-client" }
+tracing.workspace = true
+# JNI 绑定（纯 Rust）。用 Cargo.lock 里已有的 0.21.1，不引入新版本。
+jni = { version = "0.21", default-features = false }
+
+# 只在安卓上：安装 iroh 读取系统 DNS 设置所需的 JNI 上下文（iroh::dns::install_android_jni_context）。
+[target.'cfg(target_os = "android")'.dependencies]
+iroh.workspace = true

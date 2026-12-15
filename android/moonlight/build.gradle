@@ -1,0 +1,81 @@
+// 把上游 moonlight-android（../moonlight-android，原样拷入）当作库模块编译。
+//
+// 上游自己的 app/build.gradle 不参与构建；这里照着它（v12.2）写，只保留 nonRoot、只编 arm64-v8a。
+// 跟进上游新版本时，要对照上游 app/build.gradle 的变化（依赖版本、编译选项）同步这里。
+plugins {
+    id 'com.android.library'
+}
+
+def up = file('../moonlight-android/app')
+
+android {
+    namespace 'com.limelight'
+    compileSdk rootProject.ext.vvCompileSdk
+    ndkVersion rootProject.ext.vvNdkVersion
+
+    defaultConfig {
+        minSdk rootProject.ext.vvMinSdk
+
+        ndk {
+            abiFilters 'arm64-v8a'
+        }
+        externalNativeBuild {
+            ndkBuild {
+                arguments 'PRODUCT_FLAVOR=nonRoot'
+            }
+        }
+
+        // 上游在 productFlavors 里给的字段（我们只做 nonRoot）。
+        buildConfigField 'boolean', 'ROOT_BUILD', 'false'
+        // 库模块的 BuildConfig 没有 APPLICATION_ID，上游的 PosterContentProvider 要用它（我们没有启用那个组件）。
+        buildConfigField 'String', 'APPLICATION_ID', '"com.vvremote.android"'
+
+        // 上游的混淆规则（含全局的 -dontobfuscate，不能当作库的 consumer 规则）由 :app 直接引用。
+    }
+
+    buildFeatures {
+        buildConfig = true
+        resValues = true
+    }
+
+    sourceSets {
+        main {
+            manifest.srcFile "${up}/src/main/AndroidManifest.xml"
+            java.srcDirs = ["${up}/src/main/java"]
+            res.srcDirs = ["${up}/src/main/res"]
+        }
+    }
+
+    externalNativeBuild {
+        ndkBuild {
+            path "${up}/src/main/jni/Android.mk"
+        }
+    }
+
+    compileOptions {
+        encoding 'UTF-8'
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+        coreLibraryDesugaringEnabled true
+    }
+
+    lint {
+        disable 'MissingTranslation'
+        lintConfig file("${up}/lint.xml")
+    }
+}
+
+dependencies {
+    // 与上游 app/build.gradle（v12.2）相同。
+    implementation 'org.bouncycastle:bcprov-jdk18on:1.85.2'
+    implementation 'org.bouncycastle:bcpkix-jdk18on:1.85'
+    implementation 'org.jcodec:jcodec:0.2.5'
+    implementation 'com.squareup.okhttp3:okhttp:5.5.0'
+    implementation 'org.jmdns:jmdns:3.6.3'
+    implementation 'com.github.cgutman:ShieldControllerExtensions:1.0.1'
+
+    coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.1.5'
+
+    // vv远程：上游 Game.java 里的接线钩子（VvGameHooks）在 :vvlink 里。
+    implementation project(':vvlink')
+}

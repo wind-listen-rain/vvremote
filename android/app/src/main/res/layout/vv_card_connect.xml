@@ -1,0 +1,132 @@
+<?xml version="1.0" encoding="utf-8"?>
+<merge xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- 没设置服务器时显示 -->
+    <LinearLayout
+        android:id="@+id/setup_card"
+        style="@style/VvCard"
+        android:visibility="gone">
+
+        <TextView style="@style/VvCardTitle" android:text="@string/setup_title" />
+
+        <TextView
+            style="@style/VvHint"
+            android:layout_marginTop="8dp"
+            android:text="@string/setup_help" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="16dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <Button
+                android:id="@+id/setup_scan"
+                style="@style/VvPrimaryButton"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:paddingStart="32dp"
+                android:paddingEnd="32dp"
+                android:text="@string/setup_scan" />
+
+            <Button
+                android:id="@+id/setup_paste"
+                style="@style/VvTextButton"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="8dp"
+                android:text="@string/setup_paste" />
+
+            <Button
+                android:id="@+id/setup_manual"
+                style="@style/VvTextButton"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="@string/setup_manual" />
+        </LinearLayout>
+
+        <TextView
+            style="@style/VvHint"
+            android:layout_marginTop="8dp"
+            android:text="@string/setup_where" />
+    </LinearLayout>
+
+    <LinearLayout
+        android:id="@+id/connect_card"
+        style="@style/VvCard">
+
+        <TextView style="@style/VvCardTitle" android:text="@string/connect_title" />
+
+        <TextView
+            style="@style/VvHint"
+            android:layout_marginTop="16dp"
+            android:labelFor="@+id/device_code"
+            android:text="@string/device_code_label" />
+
+        <EditText
+            android:id="@+id/device_code"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:hint="@string/device_code_hint"
+            android:imeOptions="actionGo"
+            android:importantForAutofill="no"
+            android:inputType="number"
+            android:minHeight="56dp"
+            android:singleLine="true"
+            android:textSize="26sp" />
+
+        <CheckBox
+            android:id="@+id/extend_display"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:minHeight="48dp"
+            android:text="@string/extend_option" />
+
+        <TextView
+            android:id="@+id/extend_help"
+            style="@style/VvHint"
+            android:text="@string/extend_help"
+            android:visibility="gone" />
+
+        <Button
+            android:id="@+id/connect_button"
+            style="@style/VvPrimaryButton"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:text="@string/connect_button" />
+
+        <TextView
+            style="@style/VvHint"
+            android:layout_marginTop="12dp"
+            android:text="@string/connect_help" />
+
+        <LinearLayout
+            android:id="@+id/active_session"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:visibility="gone">
+
+            <TextView
+                android:id="@+id/active_session_text"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="@string/active_session"
+                android:textColor="@color/vv_accent"
+                android:textSize="15sp" />
+
+            <Button
+                android:id="@+id/active_session_button"
+                style="@style/VvTextButton"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="@string/active_session_button" />
+        </LinearLayout>
+    </LinearLayout>
+</merge>

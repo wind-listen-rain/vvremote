@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">vv远程</string>
+    <string name="advanced_settings">高级串流设置</string>
+    <string name="connect_title">连接电脑</string>
+    <string name="device_code_label">对方的设备码</string>
+    <string name="device_code_hint">9 位数字，例如 123 456 789</string>
+    <string name="connect_button">连接</string>
+    <string name="extend_option">当作对方的副屏</string>
+    <string name="extend_help">只影响这一次连接：对方电脑多出一块扩展屏，显示在这台平板上（对方原来的屏照常用）。对方要是新版本；Windows 电脑要先装虚拟显示器驱动。副屏主要用来显示：两边同时操作时会抢同一个鼠标指针。</string>
+    <string name="connect_help">设备码显示在对方电脑的 vv远程 上（要先打开“允许控制本机”）。第一次连接某台电脑时，还要输入对方屏幕上的 6 位配对码；以后再连就不用了。</string>
+    <string name="recent_title">最近连接</string>
+    <string name="recent_empty">还没有连接过电脑。</string>
+    <string name="recent_help">点一下直接连接，长按可从列表中移除。</string>
+    <string name="setup_title">先设置服务器</string>
+    <string name="setup_help">两台设备要通过一台“服务器”互相找到。vv远程 没有公共服务器：请扫提供服务器的那台电脑上的二维码，或者粘贴它的连接码，只需设置一次。</string>
+    <string name="setup_scan">扫二维码</string>
+    <string name="setup_paste">粘贴连接码</string>
+    <string name="setup_manual">手动填写</string>
+    <string name="setup_where">二维码和连接码在那台电脑的 vv远程 上：点“添加设备”就能看到。自己在云主机上部署了 vv-server 的，选“手动填写”。</string>
+    <string name="menu">更多</string>
+    <string name="back">返回</string>
+    <string name="active_session">有一个正在进行的连接</string>
+    <string name="active_session_button">回到连接</string>
+    <string name="update_download">去下载</string>
+    <string name="update_ignore">这个版本不再提醒</string>
+    <string name="update_close">关闭</string>
+</resources>

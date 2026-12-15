@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 宽屏（平板横屏、大屏）：左边连接，右边最近连接，两栏；有新版本时上面多一张横跨两栏的提示卡片。 -->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/root"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:orientation="vertical">
+
+    <include layout="@layout/vv_header" />
+
+    <ScrollView
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1"
+        android:fillViewport="true">
+
+        <com.vvremote.android.ui.MaxWidthLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_gravity="center_horizontal"
+            android:maxWidth="@dimen/vv_wide_max_width"
+            android:orientation="vertical"
+            android:padding="@dimen/vv_page_padding">
+
+            <!-- 有新版本时的提示卡片：横跨两栏 -->
+            <include layout="@layout/vv_card_update" />
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:baselineAligned="false"
+                android:orientation="horizontal">
+
+                <LinearLayout
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:orientation="vertical">
+
+                    <include layout="@layout/vv_card_connect" />
+                </LinearLayout>
+
+                <Space
+                    android:layout_width="@dimen/vv_card_gap"
+                    android:layout_height="match_parent" />
+
+                <LinearLayout
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:orientation="vertical">
+
+                    <include layout="@layout/vv_card_recent" />
+                </LinearLayout>
+            </LinearLayout>
+        </com.vvremote.android.ui.MaxWidthLayout>
+    </ScrollView>
+</LinearLayout>

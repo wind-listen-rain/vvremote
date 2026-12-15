@@ -1,0 +1,89 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/root"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:orientation="vertical">
+
+    <include layout="@layout/vv_header" />
+
+    <ScrollView
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1"
+        android:fillViewport="true">
+
+        <FrameLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content">
+
+            <com.vvremote.android.ui.MaxWidthLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_gravity="center_horizontal"
+                android:maxWidth="@dimen/vv_connect_max_width"
+                android:orientation="vertical"
+                android:padding="@dimen/vv_page_padding">
+
+                <LinearLayout style="@style/VvCard">
+
+                    <TextView
+                        android:id="@+id/host_title"
+                        style="@style/VvCardTitle"
+                        android:textSize="24sp" />
+
+                    <TextView
+                        android:id="@+id/host_subtitle"
+                        style="@style/VvHint"
+                        android:layout_marginTop="2dp" />
+
+                    <TextView
+                        android:id="@+id/status"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="24dp"
+                        android:textColor="@color/vv_text"
+                        android:textSize="19sp" />
+
+                    <ProgressBar
+                        android:id="@+id/progress"
+                        style="@android:style/Widget.Material.ProgressBar.Horizontal"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="12dp"
+                        android:indeterminate="true" />
+
+                    <TextView
+                        android:id="@+id/details"
+                        style="@style/VvHint"
+                        android:layout_marginTop="16dp"
+                        android:textIsSelectable="false" />
+
+                    <TextView
+                        android:id="@+id/notice"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="12dp"
+                        android:textColor="@color/vv_warning"
+                        android:textSize="15sp"
+                        android:visibility="gone" />
+
+                    <Button
+                        android:id="@+id/primary"
+                        style="@style/VvPrimaryButton"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="24dp"
+                        android:visibility="gone" />
+
+                    <Button
+                        android:id="@+id/secondary"
+                        style="@style/VvTextButton"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="4dp" />
+                </LinearLayout>
+            </com.vvremote.android.ui.MaxWidthLayout>
+        </FrameLayout>
+    </ScrollView>
+</LinearLayout>
