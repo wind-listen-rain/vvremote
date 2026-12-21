@@ -46,6 +46,10 @@ struct Cli {
     /// 以管理员身份重新启动时由旧实例传入：等旧实例退出、放开单实例锁（最多等 60 秒）
     #[arg(long, hide = true)]
     elevated_relaunch: bool,
+    /// 后台服务方式：“允许控制本机”由后台被控进程（host-service）负责，本程序经这个本机通道看它、操作它
+    /// （Unix 上是套接字文件的路径，Windows 上是命名管道名）
+    #[arg(long, value_name = "地址", global = true)]
+    host_ipc: Option<String>,
     #[command(subcommand)]
     cmd: Option<Cmd>,
 }
@@ -159,6 +163,53 @@ enum Cmd {
         /// 显示器编号
         #[arg(long)]
         id: u32,
+    },
+    /// 后台被控进程：只负责“允许控制本机”和“把这台电脑当服务器”，在本机通道上给界面提供服务，直到收到
+    /// 退出信号或通道上的 shutdown 命令。按数据目录里的设置恢复上次的状态
+    #[command(hide = true)]
+    HostService {
+        /// 通道地址（默认 Unix 上是 <数据目录>/host.sock，Windows 上是 \\.\pipe\vvremote-host）
+        #[arg(long, value_name = "地址")]
+        ipc: Option<String>,
+    },
+    /// 内部用（只有 Windows）：系统服务本体，由 Windows 的服务管理器启动（完整安装时登记的命令就是它）。
+    /// 在当前控制台会话里以 SYSTEM 身份拉起 host-service，看着它，会话变了就换到新会话里
+    #[command(hide = true)]
+    Service,
+    /// 完整安装用（只有 Windows，要管理员权限，由安装程序调用）：准备数据目录和权限、写注册表、建立并启动系统服务
+    #[command(hide = true)]
+    ServiceInstall {
+        /// 安装它的那个账号的 SID（只有这个账号能经本机通道操作“允许控制本机”），例如 S-1-5-21-…
+        #[arg(long, value_name = "SID")]
+        owner_sid: String,
+    },
+    /// 完整安装用（只有 Windows，要管理员权限）：停止并删除系统服务、删掉注册表项
+    #[command(hide = true)]
+    ServiceUninstall {
+        /// 同时删除 %ProgramData%\vvremote（设备身份、设置、收到的文件、日志）；默认保留
+        #[arg(long)]
+        purge: bool,
+    },
+    /// 只有 Windows：打印系统服务是否安装、是否在运行、注册表里的登记、当前账号是不是管理它的账号（不需要管理员权限）
+    #[command(hide = true)]
+    ServiceStatus,
+    /// 只有 Windows，要管理员权限：停止系统服务并等它停稳（覆盖安装前用；不删除）
+    #[command(hide = true)]
+    ServiceStop,
+    /// 只有 Windows，要管理员权限：启动系统服务并等它运行起来
+    #[command(hide = true)]
+    ServiceStart,
+    /// 连上后台被控进程的通道做一件事（排错、测试用）：status、enable、disable、regenerate、shutdown
+    HostCtl {
+        /// 要做的事
+        #[arg(value_enum)]
+        action: headless::CtlAction,
+        /// 通道地址（默认同 host-service）
+        #[arg(long, value_name = "地址")]
+        ipc: Option<String>,
+        /// status 时也打印配对码（默认不打印）
+        #[arg(long)]
+        show_pairing_code: bool,
     },
     /// 检查有没有新版本：打印当前版本、查到的版本和用的是哪个地址（不改任何设置，不下载任何东西）
     CheckUpdate,
@@ -323,10 +374,35 @@ fn run(cli: Cli) -> i32 {
     if let Some(Cmd::DisplaySetMain { id }) = &cli.cmd {
         return display_set_main(*id);
     }
-    let data_dir = cli
+    // 系统服务相关的命令：不碰用户的数据目录、不拿单实例锁、不写 vvremote.log。
+    if let Some(code) = service_command(&cli.cmd) {
+        return code;
+    }
+    // 后台被控进程：先关上“打开窗口、文件夹、网页”的闸；发布版还不读改变程序位置、数据位置的环境变量
+    // （见 platform::forbid_ui_actions 的说明）。要在算数据目录之前做。
+    let is_host_service = cli.headless && matches!(cli.cmd, Some(Cmd::HostService { .. }));
+    if is_host_service {
+        platform::forbid_ui_actions();
+        if !cfg!(debug_assertions) {
+            platform::lock_env_overrides();
+        }
+    }
+    let mut data_dir = cli
         .data_dir
         .clone()
         .unwrap_or_else(platform::default_data_dir);
+    // 完整安装：以 SYSTEM 身份运行的后台被控进程只用固定的数据目录（%ProgramData%\vvremote\data），
+    // 不看命令行和环境变量（系统服务传来的本来就是它）。
+    let system_host_service = is_host_service && platform::running_as_system();
+    if system_host_service {
+        match service_data_dir() {
+            Some(d) => data_dir = d,
+            None => {
+                eprintln!("找不到 ProgramData 文件夹");
+                return 1;
+            }
+        }
+    }
     if cli.export_logs {
         // 不拿单实例锁、不写日志：界面正开着时也能导出（正在写的日志以共享方式读）。
         return match vv_desktop::core::log_export::export(&data_dir, None) {
@@ -363,6 +439,39 @@ fn run(cli: Cli) -> i32 {
             },
             *as_main_seconds,
         );
+    }
+    let ipc_addr = |v: &Option<String>| match v {
+        Some(a) => vv_desktop::core::host_ipc::IpcAddr::parse(a),
+        None => vv_desktop::core::host_ipc::IpcAddr::default_for(&data_dir),
+    };
+    if cli.headless
+        && let Some(Cmd::HostCtl {
+            action,
+            ipc,
+            show_pairing_code,
+        }) = &cli.cmd
+    {
+        // 只是通道的客户端：不拿单实例锁、不写日志文件。
+        // 没写 --ipc 时：Windows 完整安装（注册表里登记了、本程序就在安装目录里）连系统服务的通道，并核对管道的所有者。
+        let (addr, verify_owner) = match (ipc, platform::installed_service_mode()) {
+            (None, Some(info)) => (vv_desktop::core::host_ipc::IpcAddr::parse(&info.pipe), true),
+            _ => (ipc_addr(ipc), false),
+        };
+        return match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(rt) => rt.block_on(headless::run_host_ctl(
+                &addr,
+                *action,
+                *show_pairing_code,
+                verify_owner,
+            )),
+            Err(e) => {
+                eprintln!("无法启动：{e}");
+                1
+            }
+        };
     }
     if cli.headless && matches!(cli.cmd, Some(Cmd::AudioDevices)) {
         return headless::run_audio_devices();
@@ -446,6 +555,58 @@ fn run(cli: Cli) -> i32 {
     }
     let mut cfg = CoreConfig::new(data_dir.clone());
     cfg.clipboard = platform::system_clipboard();
+    let service_addr = match &cli.cmd {
+        Some(Cmd::HostService { ipc }) if cli.headless => {
+            if cli.host_ipc.is_some() {
+                eprintln!(
+                    "host-service 本身就是后台被控进程，不能再写 --host-ipc（通道地址用 --ipc）"
+                );
+                return 2;
+            }
+            cfg.host_service = true;
+            if system_host_service {
+                // 完整安装：通道名固定，访问控制按注册表里登记的账号生成；生成不了就不启动（不退而求其次）。
+                match host_service_sddl() {
+                    Ok(sddl) => Some((
+                        vv_desktop::core::host_ipc::IpcAddr::parse(
+                            vv_desktop::core::host_ipc::DEFAULT_PIPE_NAME,
+                        ),
+                        vv_desktop::core::host_ipc::IpcSecurity::Sddl(sddl),
+                    )),
+                    Err(e) => {
+                        tracing::error!("[通道] 后台服务没能启动：{e}");
+                        eprintln!("{e}");
+                        return 1;
+                    }
+                }
+            } else {
+                Some((
+                    ipc_addr(ipc),
+                    vv_desktop::core::host_ipc::IpcSecurity::default(),
+                ))
+            }
+        }
+        _ => None,
+    };
+    if let Some(a) = &cli.host_ipc {
+        cfg.host_backend = vv_desktop::core::HostBackend::Remote {
+            addr: vv_desktop::core::host_ipc::IpcAddr::parse(a),
+        };
+    } else if cli.cmd.is_none()
+        && !cli.headless
+        && let Some(info) = platform::installed_service_mode()
+    {
+        // Windows 完整安装：“允许控制本机”由系统服务负责，界面经它的通道操作（先核对管道的所有者）。
+        tracing::info!(
+            "[通道] 这是完整安装，“允许控制本机”由后台服务负责（通道 {}）",
+            info.pipe
+        );
+        cfg.host_backend = vv_desktop::core::HostBackend::Remote {
+            addr: vv_desktop::core::host_ipc::IpcAddr::parse(&info.pipe),
+        };
+        cfg.host_ipc_verify_owner = true;
+        cfg.host_service_exports = info.exports_dir;
+    }
     cfg.launch_args = std::env::args_os().skip(1).collect();
     cfg.tunnel_only = matches!(
         cli.cmd,
@@ -508,9 +669,20 @@ fn run(cli: Cli) -> i32 {
                 | Cmd::CheckUpdate
                 | Cmd::AudioDevices
                 | Cmd::VirtualDisplayTest { .. }
-                | Cmd::DisplaySetMain { .. },
+                | Cmd::DisplaySetMain { .. }
+                | Cmd::HostCtl { .. }
+                | Cmd::Service
+                | Cmd::ServiceInstall { .. }
+                | Cmd::ServiceUninstall { .. }
+                | Cmd::ServiceStatus
+                | Cmd::ServiceStop
+                | Cmd::ServiceStart,
             ) => {
                 unreachable!("前面已处理")
+            }
+            Some(Cmd::HostService { .. }) => {
+                let (addr, sec) = service_addr.expect("上面已设置");
+                rt.block_on(headless::run_host_service(core, addr, sec))
             }
             Some(Cmd::Host {
                 common,
@@ -564,6 +736,82 @@ fn run(cli: Cli) -> i32 {
     drop(lock);
     rt.shutdown_timeout(Duration::from_secs(2));
     code
+}
+
+/// 系统服务相关的命令（只有 Windows 上有实现）。不是这类命令时返回 `None`。
+fn service_command(cmd: &Option<Cmd>) -> Option<i32> {
+    let report = |r: Result<(), String>| match r {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("失败：{e}");
+            1
+        }
+    };
+    #[cfg(windows)]
+    {
+        use platform::service_windows as sw;
+        let logged = |name: &str, r: Result<(), String>| {
+            if let Err(e) = &r {
+                sw::log_command_error(name, e);
+            }
+            report(r)
+        };
+        Some(match cmd {
+            Some(Cmd::Service) => sw::run_dispatcher(),
+            Some(Cmd::ServiceInstall { owner_sid }) => {
+                logged("service-install", sw::install(owner_sid))
+            }
+            Some(Cmd::ServiceUninstall { purge }) => {
+                logged("service-uninstall", sw::uninstall(*purge))
+            }
+            Some(Cmd::ServiceStatus) => sw::status(),
+            Some(Cmd::ServiceStop) => logged("service-stop", sw::stop()),
+            Some(Cmd::ServiceStart) => logged("service-start", sw::start()),
+            _ => return None,
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = report;
+        match cmd {
+            Some(
+                Cmd::Service
+                | Cmd::ServiceInstall { .. }
+                | Cmd::ServiceUninstall { .. }
+                | Cmd::ServiceStatus
+                | Cmd::ServiceStop
+                | Cmd::ServiceStart,
+            ) => {
+                eprintln!("系统服务（完整安装）只在 Windows 上可用");
+                Some(2)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// 完整安装时后台被控进程的数据目录（只有 Windows 上有）。
+fn service_data_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        platform::service_windows::service_data_dir()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// 完整安装时后台被控进程通道的访问控制（只有 Windows 上有）。
+fn host_service_sddl() -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        platform::service_windows::host_service_pipe_sddl()
+    }
+    #[cfg(not(windows))]
+    {
+        Err("只在 Windows 上有".into())
+    }
 }
 
 /// `display-set-main`：只做换主屏这一件事（见 `platform::display_macos::set_main_command`）。
@@ -680,12 +928,14 @@ fn run_gui(core: &Core, data_dir: &std::path::Path, cli: &Cli, rt: &tokio::runti
     // 新版本提醒：先按上次的结果显示，启动约 30 秒后在后台检查（设置里可以关）。
     core.start_update_checks();
     let minimize = cli.minimized || (cli.autostart && settings.start_minimized);
-    // 内置服务器先起（被控端要连它）。
-    if settings.setup_done && settings.builtin_server.enabled {
-        core.start_builtin();
-    }
-    if settings.setup_done && settings.host_enabled {
-        core.set_host_enabled(true);
+    // 内置服务器先起（被控端要连它）。后台服务方式下两者都由后台进程自己按它的设置恢复。
+    if !core.is_remote_host() {
+        if settings.setup_done && settings.builtin_server.enabled {
+            core.start_builtin();
+        }
+        if settings.setup_done && settings.host_enabled {
+            core.set_host_enabled(true);
+        }
     }
     let quit = Arc::new(AtomicBool::new(false));
     let ctx_slot: Arc<Mutex<Option<eframe::egui::Context>>> = Arc::new(Mutex::new(None));
@@ -747,6 +997,32 @@ mod tests {
             Cli::try_parse_from(["vvremote", "--headless", "display-set-main", "--id", "x"])
                 .is_err()
         );
+        // 系统服务的几个内部命令：能解析；--owner-sid 必填。
+        let cli = Cli::try_parse_from([
+            "vvremote",
+            "--headless",
+            "service-install",
+            "--owner-sid",
+            "S-1-5-21-1-2-3-1001",
+        ])
+        .unwrap();
+        assert!(
+            matches!(cli.cmd, Some(Cmd::ServiceInstall { ref owner_sid }) if owner_sid == "S-1-5-21-1-2-3-1001")
+        );
+        assert!(Cli::try_parse_from(["vvremote", "--headless", "service-install"]).is_err());
+        let cli = Cli::try_parse_from(["vvremote", "--headless", "service-uninstall", "--purge"])
+            .unwrap();
+        assert!(matches!(
+            cli.cmd,
+            Some(Cmd::ServiceUninstall { purge: true })
+        ));
+        for c in ["service", "service-status", "service-stop", "service-start"] {
+            let cli = Cli::try_parse_from(["vvremote", "--headless", c]).unwrap();
+            #[cfg(not(windows))]
+            assert_eq!(run(cli), 2, "{c} 只在 Windows 上有");
+            #[cfg(windows)]
+            let _ = cli;
+        }
         // 漏写 --headless：在做任何事之前就报错退出（不会去换主屏）。
         let cli = Cli::try_parse_from(["vvremote", "display-set-main", "--id", "7"]).unwrap();
         assert_eq!(run(cli), 2);

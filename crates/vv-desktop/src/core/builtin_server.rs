@@ -350,7 +350,7 @@ pub fn candidate_urls(addrs: &LocalAddrs, port: u16, public_address: &str) -> Ve
 // ---------------------------------------------------------------- 在外面能不能用
 
 /// 在外面（不在同一个 Wi-Fi 里）能不能用。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum Reach {
     /// 没有任何可能从外网到达的地址。
     #[default]

@@ -830,6 +830,8 @@ fn shots() -> Vec<Shot> {
     exported.log_export = Some(LogExport::Done {
         zip: PathBuf::from(r"C:\Users\xiaoli\.vv\exports\vv远程-日志-20261204-153012.zip"),
         folder: PathBuf::from(r"C:\Users\xiaoli\.vv\exports"),
+        service_zip: None,
+        note: None,
     });
     // 键盘鼠标被系统拦住（Windows 被控端）。
     let windows = AdminView {

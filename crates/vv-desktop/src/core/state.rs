@@ -3,11 +3,13 @@
 use std::path::PathBuf;
 use std::time::SystemTime;
 
+use serde::{Deserialize, Serialize};
+
 use super::quality::LineLevel;
 use super::settings::Settings;
 
 /// “允许控制本机”的阶段。
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub enum HostPhase {
     #[default]
     Off,
@@ -21,7 +23,7 @@ pub enum HostPhase {
 }
 
 /// 当前连着本机的一台主控端。
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ConnectedPeer {
     pub peer_id: String,
     pub name: String,
@@ -31,7 +33,7 @@ pub struct ConnectedPeer {
 }
 
 /// 本机信任的一台主控端。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrustedPeer {
     pub peer_id: String,
     pub name: String,
@@ -40,12 +42,14 @@ pub struct TrustedPeer {
 }
 
 /// 被控端（允许控制本机）的状态。
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct HostView {
     pub phase: HostPhase,
     pub device_code: Option<String>,
     pub pairing_code: Option<String>,
-    /// 暂停接受新设备配对，直到这个时间。
+    /// 暂停接受新设备配对，直到这个时间（经本机通道传时写成 Unix 毫秒）。
+    #[serde(with = "unix_ms_opt")]
     pub paused_until: Option<SystemTime>,
     pub connected: Vec<ConnectedPeer>,
     pub trusted: Vec<TrustedPeer>,
@@ -62,7 +66,7 @@ pub struct HostView {
 }
 
 /// 本机能不能做副屏（查过之后才有）。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ExtendDriver {
     /// 能做（附后端的名字）。
     Ready(String),
@@ -73,7 +77,7 @@ pub enum ExtendDriver {
 }
 
 /// 被控端的副屏情况。
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct HostExtendView {
     /// 本机能不能做副屏（“允许控制本机”打开时查一次，收到请求时再查）。
     pub driver: Option<ExtendDriver>,
@@ -84,7 +88,7 @@ pub struct HostExtendView {
 }
 
 /// 被控端的麦克风情况。
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct HostMicView {
     /// 已经查过本机的设备（没查过时不显示“没有设备”之类的话）。
     pub checked: bool,
@@ -97,7 +101,7 @@ pub struct HostMicView {
 }
 
 /// 远程的键盘鼠标被系统拦住时，被控端界面上的提示。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InputNotice {
     /// 一句话，例如“现在最前面的窗口（任务管理器）需要管理员权限，远程的键盘鼠标控制不了它。”
     pub text: String,
@@ -299,7 +303,7 @@ pub enum ServerTest {
 }
 
 /// 内置服务器（“把这台电脑当服务器”）的阶段。
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum ServerPhase {
     #[default]
     Off,
@@ -310,7 +314,8 @@ pub enum ServerPhase {
 }
 
 /// 内置服务器的状态。
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ServerView {
     pub phase: ServerPhase,
     /// 端口。
@@ -333,6 +338,10 @@ pub enum LogExport {
     Done {
         zip: PathBuf,
         folder: PathBuf,
+        /// 后台服务方式：后台进程那边的日志（复制到了 `folder` 里）。
+        service_zip: Option<PathBuf>,
+        /// 后台服务方式下没能导出后台进程那边的日志时的说明。
+        note: Option<String>,
     },
     /// 没导出成功（附给用户看的说明）。
     Failed(String),
@@ -363,6 +372,8 @@ pub struct CoreState {
     pub update: UpdateView,
     /// 本机的声音设备（设置页的麦克风下拉框用；打开设置时刷新，没查过时为 `None`）。
     pub audio_devices: Option<super::mic::AudioDevices>,
+    /// 后台服务方式时才有：“允许控制本机”跑在后台进程里，界面经本机通道看它、操作它。
+    pub host_service: Option<HostServiceView>,
 }
 
 /// 新版本提醒（见 `core::update`）。
@@ -414,4 +425,38 @@ impl UpdateCheck {
             Self::Failed => "检查失败，可能是网络连不上 GitHub".into(),
         }
     }
+}
+
+/// `Option<SystemTime>` 写成 Unix 毫秒（整数，没有时为 null）：与平台无关、稳定的表示法（本机通道用）。
+mod unix_ms_opt {
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(t: &Option<SystemTime>, s: S) -> Result<S::Ok, S::Error> {
+        match t {
+            None => s.serialize_none(),
+            Some(t) => {
+                let ms = t
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+                s.serialize_some(&ms)
+            }
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<SystemTime>, D::Error> {
+        let v: Option<u64> = Option::deserialize(d)?;
+        // 不合理的大数（溢出）按“没有”处理，不出错。
+        Ok(v.and_then(|ms| UNIX_EPOCH.checked_add(Duration::from_millis(ms))))
+    }
+}
+
+/// 后台服务方式（`CoreConfig::host_backend` 是 `Remote`）时，界面进程与后台进程的连接情况。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct HostServiceView {
+    /// 现在连着后台进程。
+    pub connected: bool,
+    /// 后台进程收别人发到本机的文件的固定位置（连上过之后才有）。
+    pub receive_dir: Option<PathBuf>,
 }

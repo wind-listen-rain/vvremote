@@ -7,7 +7,7 @@ use std::ffi::OsString;
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use tokio::runtime::Handle;
@@ -17,6 +17,7 @@ use vv_agent::{ClipboardAccess, ClipboardSync, Direction, FileTransfer, PathMode
 use super::builtin_server::{self, ServerCmd};
 use super::child::SpawnFn;
 use super::errors::friendly;
+use super::host_ipc::{self, Command, IpcAddr, RemoteHost};
 use super::input_guard::InputFacts;
 use super::settings::{Settings, SettingsStore};
 use super::state::{
@@ -35,6 +36,17 @@ pub type BeforeStream = Arc<dyn Fn(Option<&std::path::Path>) + Send + Sync>;
 /// 查一次“键盘鼠标是否被系统拦住”的事实（见 `platform::input_probe`；测试里可以换成假的）。
 /// 返回 `None` 表示这次查不了。会在阻塞线程里调用。
 pub type InputProbeFn = Arc<dyn Fn() -> Option<InputFacts> + Send + Sync>;
+
+/// “允许控制本机”（被控）这一半跑在哪里。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum HostBackend {
+    /// 在本进程里跑（以前的做法，默认）。
+    #[default]
+    Local,
+    /// 在后台被控进程里跑（`vvremote --headless host-service`）：本进程不跑被控流程和内置服务器，
+    /// 经本机通道看它的状态、给它发命令（见 `core::host_ipc`）。主控这一半照旧在本进程里。
+    Remote { addr: IpcAddr },
+}
 
 /// 核心的配置（多数字段只在测试里改）。
 #[derive(Clone)]
@@ -98,6 +110,19 @@ pub struct CoreConfig {
     /// 测试用：与 `tunnel_only` 一起用，隧道建好后打开麦克风、发这么多秒的测试音（440 Hz）代替真麦克风，
     /// 发完关掉麦克风再断开（界面上不出现）。
     pub mic_tone: Option<f64>,
+    /// 被控这一半在哪里跑（默认本进程）。
+    pub host_backend: HostBackend,
+    /// 本核心就是后台被控进程（`host-service`）：接收目录固定为 `<数据目录>/received`、不能主动给对方发文件、
+    /// 不检测“键鼠被系统拦住”、不提供“以管理员身份重新启动”，发布版不读开发用的环境变量覆盖项。
+    pub host_service: bool,
+    /// 后台服务方式下，连不上后台进程时多久重试一次。
+    pub host_ipc_retry: Duration,
+    /// 后台服务方式下，连上通道后先核对命名管道的所有者（Windows 完整安装时由 `main` 按注册表打开；
+    /// 用 `--host-ipc` 手工指定时不核对）。见 `host_ipc::ConnectOptions`。
+    pub host_ipc_verify_owner: bool,
+    /// 后台服务方式下，后台进程导出日志的固定位置（Windows 完整安装时是 `%ProgramData%\vvremote\exports`）。
+    /// 知道时，界面只接受这个文件夹里的压缩包。
+    pub host_service_exports: Option<PathBuf>,
 }
 
 impl CoreConfig {
@@ -133,6 +158,11 @@ impl CoreConfig {
             mic_tone: None,
             extend_backend: None,
             extend_hold: None,
+            host_backend: HostBackend::Local,
+            host_service: false,
+            host_ipc_retry: Duration::from_secs(3),
+            host_ipc_verify_owner: false,
+            host_service_exports: None,
         }
     }
 }
@@ -273,9 +303,21 @@ pub(crate) struct Inner {
     mic_cpal: Option<Arc<super::mic::HostMicBackend>>,
     /// 最近一次交给它的麦克风设置（允许，设备名）。
     mic_applied: Mutex<(bool, String)>,
+    /// 后台服务方式时：后台被控进程的代理。
+    remote: OnceLock<Arc<RemoteHost>>,
 }
 
 impl Inner {
+    /// 读不读开发用的环境变量覆盖项（见 [`host_ipc::env_overrides_allowed`]）。
+    pub fn env_overrides_allowed(&self) -> bool {
+        host_ipc::env_overrides_allowed(self.cfg.host_service, cfg!(debug_assertions))
+    }
+
+    /// 文件互传的设置。后台被控进程的接收目录固定为 `<数据目录>/received`（不看设置里的 `receive_dir`）。
+    fn transfer_settings(&self) -> vv_agent::TransferSettings {
+        transfer_settings_for(&self.cfg, &self.read(|s| s.settings.clone()))
+    }
+
     /// 路径策略（默认自动；自检时可以强制只走中转）。
     pub fn path_mode(&self) -> PathMode {
         *self.path_mode.lock().expect("锁中毒")
@@ -313,8 +355,7 @@ impl Inner {
         if let Some(c) = &self.clip {
             c.set_enabled(self.read(|s| s.settings.clipboard_sync));
         }
-        self.xfer
-            .set_settings(self.read(|s| s.settings.transfer_settings()));
+        self.xfer.set_settings(self.transfer_settings());
         self.sync_mic_settings();
     }
 
@@ -548,6 +589,55 @@ impl Inner {
     }
 }
 
+/// 后台服务方式：请后台进程导出它那边的日志，核对它给的位置后，复制到界面这份 `local_zip` 的旁边
+/// （`<同名>-后台服务.zip`）。返回复制出来的文件；失败时是给用户看的一句话。
+async fn fetch_service_logs(
+    inner: &Arc<Inner>,
+    r: &RemoteHost,
+    local_zip: &std::path::Path,
+) -> Result<PathBuf, String> {
+    let connected = inner.read(|s| s.host_service.as_ref().is_some_and(|h| h.connected));
+    if !connected {
+        return Err("后台服务没有在运行，下面只有界面这边的日志。".into());
+    }
+    if !r.supports(host_ipc::FEATURE_EXPORT_LOGS) {
+        return Err(host_ipc::OLD_SERVICE_NO_EXPORT.into());
+    }
+    let reply = r
+        .request_timeout(Command::ExportLogs, Duration::from_secs(120))
+        .await
+        .map_err(|e| format!("没能导出后台服务的日志（{e}），下面只有界面这边的日志。"))?;
+    let value = reply
+        .value
+        .ok_or_else(|| "后台服务的回答里没有压缩包的位置".to_string())?;
+    let expected = inner.cfg.host_service_exports.clone();
+    let stem = local_zip
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "vv远程-日志".into());
+    let dst = local_zip.with_file_name(format!("{stem}-后台服务.zip"));
+    tokio::task::spawn_blocking(move || {
+        let src = host_ipc::accept_service_export(&value, expected.as_deref())?;
+        std::fs::copy(&src, &dst).map_err(|e| format!("复制不了后台服务导出的日志（{e}）"))?;
+        tracing::info!(
+            "[通道] 已把后台服务导出的日志 {} 复制到 {}",
+            src.display(),
+            dst.display()
+        );
+        Ok(dst)
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("复制时出了意外（{e}）")))
+}
+
+fn transfer_settings_for(cfg: &CoreConfig, s: &Settings) -> vv_agent::TransferSettings {
+    let mut t = s.transfer_settings();
+    if cfg.host_service {
+        t.receive_dir = host_ipc::service_receive_dir(&cfg.data_dir);
+    }
+    t
+}
+
 fn device_name_of(s: &Settings) -> String {
     let n = s.device_name.trim();
     if n.is_empty() {
@@ -565,7 +655,18 @@ pub struct Core {
 
 impl Core {
     /// 读取设置并创建核心（不会自动打开任何角色）。必须给一个 tokio 运行时。
-    pub fn new(rt: Handle, cfg: CoreConfig) -> Self {
+    pub fn new(rt: Handle, mut cfg: CoreConfig) -> Self {
+        if cfg.host_service {
+            // 后台被控进程：高权限，没有“键鼠被系统拦住”的问题；发布版不读开发用的环境变量。
+            cfg.input_probe = None;
+            if !host_ipc::env_overrides_allowed(true, cfg!(debug_assertions)) {
+                cfg.keymap_swap_anywhere = false;
+            }
+        }
+        let remote_addr = match &cfg.host_backend {
+            HostBackend::Remote { addr } => Some(addr.clone()),
+            HostBackend::Local => None,
+        };
         let store = SettingsStore::new(&cfg.data_dir);
         let settings = store.load();
         let mut state = CoreState {
@@ -575,7 +676,8 @@ impl Core {
         };
         let (can_relaunch, running_as_admin) = crate::platform::admin_status();
         state.admin = AdminView {
-            can_relaunch,
+            // 后台服务方式（两头都是）：被控由高权限的后台进程负责，不需要“以管理员身份重新启动”。
+            can_relaunch: can_relaunch && !cfg.host_service && remote_addr.is_none(),
             running_as_admin,
         };
         if running_as_admin {
@@ -584,7 +686,8 @@ impl Core {
         let clip = cfg.clipboard.clone().map(|a| {
             ClipboardSync::with_poll(a, state.settings.clipboard_sync, cfg.clipboard_poll)
         });
-        let xfer = FileTransfer::with_runtime(state.settings.transfer_settings(), rt.clone());
+        let xfer =
+            FileTransfer::with_runtime(transfer_settings_for(&cfg, &state.settings), rt.clone());
         let mic_applied = (
             state.settings.mic_allow,
             state.settings.mic_output.trim().to_string(),
@@ -611,6 +714,10 @@ impl Core {
                 paired_at: d.paired_at,
             })
             .collect();
+        if remote_addr.is_some() {
+            state.host.phase = HostPhase::Starting("正在连接后台服务…".into());
+            state.host_service = Some(super::state::HostServiceView::default());
+        }
         let core = Self {
             inner: Arc::new(Inner {
                 cfg,
@@ -635,8 +742,20 @@ impl Core {
                 mic_backend,
                 mic_cpal,
                 mic_applied: Mutex::new(mic_applied),
+                remote: OnceLock::new(),
             }),
         };
+        if let Some(addr) = remote_addr {
+            let r = RemoteHost::start(
+                &core.inner,
+                addr,
+                core.inner.cfg.host_ipc_retry,
+                host_ipc::ConnectOptions {
+                    verify_owner: core.inner.cfg.host_ipc_verify_owner,
+                },
+            );
+            let _ = core.inner.remote.set(r);
+        }
         let weak = Arc::downgrade(&core.inner);
         core.inner.xfer.set_listener(move |e| {
             if let Some(inner) = weak.upgrade() {
@@ -671,11 +790,88 @@ impl Core {
     }
 
     /// 保存设置（整份替换，界面的“保存”用）。整份替换之后就不再有临时设置了。
+    ///
+    /// 后台服务方式：照常存进自己的设置文件，并把整份设置推给后台进程（它只采用被控相关的字段）。
     pub fn save_settings(&self, s: Settings) -> Result<(), String> {
         *self.inner.persisted.lock().expect("锁中毒") = None;
         self.inner.modify_settings(|cur| *cur = s.clone())?;
+        if let Some(r) = self.remote() {
+            self.remote_fire(
+                r,
+                Command::PushSettings {
+                    settings: Box::new(s),
+                },
+            );
+            return Ok(());
+        }
         self.resume_host_if_waiting();
         Ok(())
+    }
+
+    // ---------------- 后台服务方式（见 `core::host_ipc`） ----------------
+
+    /// 后台服务方式时的后台被控进程代理。
+    fn remote(&self) -> Option<Arc<RemoteHost>> {
+        self.inner.remote.get().cloned()
+    }
+
+    /// 被控这一半是不是跑在后台进程里（后台服务方式）。
+    pub fn is_remote_host(&self) -> bool {
+        self.inner.remote.get().is_some()
+    }
+
+    /// 后台服务方式：发一条命令，不等回答；失败时显示原因。
+    fn remote_fire(&self, r: Arc<RemoteHost>, cmd: Command) {
+        let inner = self.inner.clone();
+        let h = self.inner.rt.spawn(async move {
+            if let Err(e) = r.request(cmd).await {
+                inner.update(|s| s.toast = Some(e));
+            }
+        });
+        self.inner.track(h);
+    }
+
+    /// 后台服务方式：发一条命令并等回答（界面线程也可以调用，最多等十几秒）。
+    fn remote_call(
+        &self,
+        r: &Arc<RemoteHost>,
+        cmd: Command,
+    ) -> Result<host_ipc::ReplyBody, String> {
+        r.request_blocking(&self.inner.rt, cmd)
+    }
+
+    /// 后台被控进程：界面推来了设置，只采用被控相关的字段（见 `Settings::adopt_pushed`）。返回有没有变化。
+    /// “允许控制本机”因为还没有选服务器而停着、现在有服务器了时自动重新打开。
+    pub fn adopt_pushed_settings(&self, pushed: &Settings) -> Result<bool, String> {
+        let mut changed = false;
+        self.inner
+            .modify_settings(|s| changed |= s.adopt_pushed(pushed))?;
+        if changed {
+            tracing::info!("[通道] 采用了界面推来的设置（只取被控相关的几项）");
+        }
+        self.resume_host_if_waiting();
+        Ok(changed)
+    }
+
+    /// 从文件重新读一遍信任列表（导入身份之后）。
+    pub fn reload_trusted(&self) {
+        let t = self.inner.load_trusted();
+        self.inner.update(|s| s.host.trusted = t);
+    }
+
+    /// 后台服务方式：打开后台进程收别人发到本机的文件的文件夹。
+    pub fn open_host_receive_dir(&self) {
+        if self.inner.cfg.host_service {
+            return;
+        }
+        match self
+            .inner
+            .read(|s| s.host_service.as_ref().and_then(|h| h.receive_dir.clone()))
+        {
+            Some(d) if d.is_dir() => crate::platform::open_folder(&d),
+            Some(_) => self.toast("还没有收到过别人发到本机的文件"),
+            None => self.open_receive_dir(),
+        }
     }
 
     /// 显示一条一次性的提示。
@@ -692,13 +888,21 @@ impl Core {
 
     /// 把日志打成一个压缩包（在后台进行，结果写在 `state().log_export`）。
     /// 成功后用系统的文件管理器打开压缩包所在的文件夹（界面用；无界面模式直接调用 [`super::log_export::export`]）。
+    ///
+    /// 后台服务方式：另外请后台进程把它那边的日志打成一个压缩包（放在它固定的导出位置），再复制到本机的导出文件夹里，
+    /// 和界面这份放在一起（文件名后面加“-后台服务”）。后台进程连不上、是旧版本或导出失败时，只导出界面这份并说明原因。
     pub fn export_logs(&self) {
+        // 后台被控进程不导出到界面、不打开文件夹（它的日志经 `ExportLogs` 命令导出）。
+        if self.inner.cfg.host_service {
+            return;
+        }
         if matches!(self.inner.snapshot().log_export, Some(LogExport::Working)) {
             return;
         }
         self.inner
             .update(|s| s.log_export = Some(LogExport::Working));
         let inner = self.inner.clone();
+        let remote = self.remote();
         let h = self.inner.rt.spawn(async move {
             let dir = inner.cfg.data_dir.clone();
             let settings = inner.settings();
@@ -714,10 +918,22 @@ impl Core {
                         .parent()
                         .map(std::path::Path::to_path_buf)
                         .unwrap_or_default();
+                    let (service_zip, note) = match remote {
+                        Some(rh) => match fetch_service_logs(&inner, &rh, &r.zip_path).await {
+                            Ok(p) => (Some(p), None),
+                            Err(e) => {
+                                tracing::warn!("[通道] 没能导出后台服务的日志：{e}");
+                                (None, Some(e))
+                            }
+                        },
+                        None => (None, None),
+                    };
                     crate::platform::open_folder(&folder);
                     LogExport::Done {
                         zip: r.zip_path,
                         folder,
+                        service_zip,
+                        note,
                     }
                 }
                 Err(e) => {
@@ -743,6 +959,9 @@ impl Core {
 
     /// 打开或关闭“允许控制本机”（同时记住这个选择，下次启动时恢复）。
     pub fn set_host_enabled(&self, on: bool) {
+        if let Some(r) = self.remote() {
+            return self.remote_fire(r, Command::SetHostEnabled { on });
+        }
         if let Err(e) = self.inner.modify_settings(|s| s.host_enabled = on) {
             tracing::warn!("{e}");
         }
@@ -755,6 +974,9 @@ impl Core {
 
     /// 打开“允许控制本机”，但不改设置里记住的选择（无界面模式用）。
     pub fn start_host_without_remembering(&self) {
+        if let Some(r) = self.remote() {
+            return self.remote_fire(r, Command::SetHostEnabled { on: true });
+        }
         let phase = self.inner.snapshot().host.phase;
         if !matches!(phase, HostPhase::Off | HostPhase::Failed(_)) {
             return;
@@ -785,6 +1007,9 @@ impl Core {
 
     /// 关闭“允许控制本机”，但不改设置里记住的选择（无界面模式、自检用）。
     pub fn stop_host_without_remembering(&self) {
+        if let Some(r) = self.remote() {
+            return self.remote_fire(r, Command::SetHostEnabled { on: false });
+        }
         self.stop_host();
     }
 
@@ -850,16 +1075,30 @@ impl Core {
 
     /// 换一个配对码。
     pub fn regenerate_pairing_code(&self) {
+        if let Some(r) = self.remote() {
+            return self.remote_fire(r, Command::RegeneratePairingCode);
+        }
         self.host_cmd(HostCmd::Regenerate);
     }
 
     /// 立即恢复接受新设备配对。
     pub fn resume_pairing(&self) {
+        if let Some(r) = self.remote() {
+            return self.remote_fire(r, Command::ResumePairing);
+        }
         self.host_cmd(HostCmd::Resume);
     }
 
     /// 移除对一台主控端的信任（正在连着的会被断开）。被控端没在运行时直接改信任列表文件。
     pub fn revoke(&self, peer_id: &str) {
+        if let Some(r) = self.remote() {
+            return self.remote_fire(
+                r,
+                Command::Revoke {
+                    peer_id: peer_id.to_string(),
+                },
+            );
+        }
         if !self.host_cmd(HostCmd::Revoke(peer_id.to_string())) {
             match vv_agent::revoke_trusted_device(&self.inner.cfg.data_dir, peer_id) {
                 Ok(Some(d)) => self.toast(format!("已移除「{}」", d.name)),
@@ -904,6 +1143,11 @@ impl Core {
     /// 打开时：生成（或读出）访问密钥，把本机的服务器设置改成 `http://127.0.0.1:端口` 加这个密钥（原来的服务器设置被替换），
     /// 启动服务器；“允许控制本机”正开着时自动重新打开。关闭时停掉服务器（本机的服务器设置不动，界面会请用户另选）。
     pub fn set_builtin_server(&self, on: bool) -> Result<(), String> {
+        if let Some(r) = self.remote() {
+            return self
+                .remote_call(&r, Command::SetBuiltinServer { on })
+                .map(|_| ());
+        }
         if on {
             let dir = builtin_server::server_dir(&self.inner.cfg.data_dir);
             let key = builtin_server::load_or_create_access_key(&dir)?;
@@ -953,6 +1197,9 @@ impl Core {
 
     /// 启动内置服务器（按设置里的端口），不改设置里的开关。已经在运行时什么也不做。
     pub fn start_builtin(&self) {
+        if let Some(r) = self.remote() {
+            return self.remote_fire(r, Command::BuiltinStart);
+        }
         let mut g = self.inner.builtin_tx.lock().expect("锁中毒");
         if g.as_ref().is_some_and(|tx| !tx.is_closed()) {
             return;
@@ -969,6 +1216,9 @@ impl Core {
 
     /// 无界面模式：只在这次运行中把本机当服务器（不改设置文件），本机的服务器设置也临时指向它。
     pub fn start_builtin_temporarily(&self) -> Result<(), String> {
+        if self.is_remote_host() {
+            return Err("后台服务方式下不能临时把本机当服务器".into());
+        }
         let dir = builtin_server::server_dir(&self.inner.cfg.data_dir);
         let key = builtin_server::load_or_create_access_key(&dir)?;
         let mut s = self.inner.settings();
@@ -1003,6 +1253,14 @@ impl Core {
 
     /// 端口被占时：换成一组空闲的端口，重新启动服务器（和“允许控制本机”）。返回新的端口。
     pub fn builtin_use_free_ports(&self) -> Result<u16, String> {
+        if let Some(r) = self.remote() {
+            let v = self.remote_call(&r, Command::BuiltinUseFreePorts)?;
+            return v
+                .value
+                .and_then(|v| v.as_u64())
+                .and_then(|p| u16::try_from(p).ok())
+                .ok_or_else(|| "后台服务的回答不对".to_string());
+        }
         let b = self.inner.settings().builtin_server;
         let from = builtin_server::Ports::from_settings(&b);
         // 先停掉自己（自己占着的端口也算“被占”），再找。
@@ -1048,6 +1306,16 @@ impl Core {
 
     /// 修改“对外地址”（详细信息里手填的）。服务器正在运行时马上重新算一次候选地址（不用重启服务器）。
     pub fn set_public_address(&self, addr: &str) -> Result<(), String> {
+        if let Some(r) = self.remote() {
+            return self
+                .remote_call(
+                    &r,
+                    Command::SetPublicAddress {
+                        address: addr.to_string(),
+                    },
+                )
+                .map(|_| ());
+        }
         let a = addr.trim().to_string();
         if !a.is_empty() {
             let port = self.inner.settings().builtin_server.port;
@@ -1068,6 +1336,20 @@ impl Core {
     pub fn apply_join_code(&self, text: &str) -> Result<vv_proto::joincode::JoinCode, String> {
         let c =
             vv_proto::joincode::decode(text).map_err(|e| vv_proto::joincode::explain(text, e))?;
+        if let Some(r) = self.remote() {
+            self.remote_call(
+                &r,
+                Command::ApplyJoinCode {
+                    code: text.to_string(),
+                },
+            )?;
+            // 自己这份（主控也用）马上跟上，不等下一条状态快照。
+            self.inner.modify_settings(|s| {
+                builtin_server::apply_join_code(s, &c);
+                s.builtin_server.enabled = false;
+            })?;
+            return Ok(c);
+        }
         if self.inner.settings().builtin_server.enabled {
             self.set_builtin_server(false)?;
         }
@@ -1089,6 +1371,13 @@ impl Core {
 
     /// “添加设备”里显示的连接码（见 [`builtin_server::join_code`]）。里面有访问密钥，不要写进日志。
     pub fn join_code(&self) -> Result<String, String> {
+        if let Some(r) = self.remote() {
+            return self
+                .remote_call(&r, Command::JoinCode)?
+                .value
+                .and_then(|v| v.as_str().map(str::to_string))
+                .ok_or_else(|| "后台服务的回答不对".to_string());
+        }
         builtin_server::join_code(&self.inner.snapshot())
     }
 
@@ -1101,6 +1390,11 @@ impl Core {
 
     /// 连接；`extend` 为真时“当作对方的副屏”（只影响这一次连接）：请对方建一块虚拟屏，远程画面显示那块屏。
     pub fn connect_with(&self, device_code: &str, pairing_code: Option<String>, extend: bool) {
+        // 后台被控进程不去控制别的电脑（那会启动画面客户端，而它以高权限运行）。
+        if self.inner.cfg.host_service {
+            tracing::warn!("[安全] 后台被控进程不去连接别的电脑，已忽略");
+            return;
+        }
         let phase = self.inner.snapshot().ctl.phase;
         if !matches!(phase, CtlPhase::Idle | CtlPhase::Failed { .. }) {
             return;
@@ -1132,6 +1426,9 @@ impl Core {
 
     /// 被控端：结束正在进行的副屏（删掉虚拟屏、画面服务改回原来的屏）。
     pub fn end_extend(&self) {
+        if let Some(r) = self.remote() {
+            return self.remote_fire(r, Command::EndExtend);
+        }
         if let Some(tx) = self.inner.host_tx.lock().expect("锁中毒").as_ref() {
             let _ = tx.send(HostCmd::EndExtend);
         }
@@ -1177,6 +1474,21 @@ impl Core {
     /// 把选好（或拖进窗口）的文件发给 `peer_id`。文件夹不发，给一句说明；经服务器中转时先请用户确认一次
     /// （确认框见 `state().transfers.confirm`），直连时直接开始。
     pub fn request_send(&self, peer_id: &str, paths: Vec<PathBuf>) {
+        // 后台被控进程不提供“主动给对方发文件”的入口（否则等于让普通用户借高权限进程读任意文件）。
+        if self.inner.cfg.host_service {
+            tracing::warn!("[文件] 后台被控进程不主动发文件，已拒绝");
+            return;
+        }
+        // 后台服务方式：连着本机的设备由后台进程负责，这边不能给它们发。
+        if self.is_remote_host()
+            && self.inner.read(|s| {
+                s.ctl.host_peer.as_deref() != Some(peer_id)
+                    && s.host.connected.iter().any(|c| c.peer_id == peer_id)
+            })
+        {
+            self.toast(host_ipc::REMOTE_NO_SEND);
+            return;
+        }
         let (folders, files): (Vec<PathBuf>, Vec<PathBuf>) =
             paths.into_iter().partition(|p| p.is_dir());
         if !folders.is_empty() {
@@ -1265,6 +1577,9 @@ impl Core {
 
     /// 打开一个传输的文件所在的文件夹（收到的文件：保存的位置；发出的文件：源文件的位置）。不打开文件本身。
     pub fn reveal_transfer(&self, id: vv_agent::TransferId) {
+        if self.inner.cfg.host_service {
+            return;
+        }
         let Some(t) = self.inner.xfer.get(id) else {
             return;
         };
@@ -1277,6 +1592,9 @@ impl Core {
 
     /// 打开接收文件夹（还没有时先建好）。
     pub fn open_receive_dir(&self) {
+        if self.inner.cfg.host_service {
+            return;
+        }
         let d = self.inner.settings().receive_dir_path();
         let _ = std::fs::create_dir_all(&d);
         crate::platform::open_folder(&d);
@@ -1300,6 +1618,9 @@ impl Core {
     /// （同一个数据目录、原来的其它参数），本实例随后正常收尾退出（告诉主控端“正在以管理员身份重新启动”）；
     /// 用户取消时什么都不变，提示一句“已取消”。
     pub fn relaunch_as_admin(&self) {
+        if self.inner.cfg.host_service {
+            return;
+        }
         let admin = self.inner.read(|s| s.admin);
         if !admin.can_relaunch || admin.running_as_admin {
             return;
@@ -1519,6 +1840,9 @@ impl Core {
 
     /// “去下载”：用系统浏览器打开固定的下载页（不使用清单里的任何网址）。
     pub fn open_download_page(&self) {
+        if self.inner.cfg.host_service {
+            return;
+        }
         tracing::info!("[更新] 打开下载页 {}", vv_client::update::DOWNLOAD_PAGE);
         crate::platform::open_url(vv_client::update::DOWNLOAD_PAGE);
     }
@@ -1526,6 +1850,10 @@ impl Core {
     /// 退出前调用：停止两个角色和所有子进程，最多等 `max`。
     pub async fn shutdown(&self, max: Duration) {
         self.disconnect();
+        // 后台服务方式：只断开与后台进程的连接，后台进程（和“允许控制本机”）照常运行。
+        if let Some(r) = self.remote() {
+            r.stop();
+        }
         let server_tx = self.inner.builtin_tx.lock().expect("锁中毒").take();
         let tx = self.inner.host_tx.lock().expect("锁中毒").take();
         let host_done = async {

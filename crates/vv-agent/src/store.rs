@@ -480,6 +480,156 @@ pub fn revoke_trusted_device(
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// 被控端身份的搬家（桌面版改成“后台服务方式”时，把界面进程里的被控身份交给后台进程）
+
+/// 被控端身份三件套的内容（文件原文）。`host_state`、`trusted_devices` 没有时为 `None`。
+#[derive(Clone, PartialEq, Eq)]
+pub struct HostIdentity {
+    /// `host.key` 的内容（32 字节的十六进制）。
+    pub host_key: String,
+    /// `host-state.json` 的内容。
+    pub host_state: Option<String>,
+    /// `trusted-devices.json` 的内容。
+    pub trusted_devices: Option<String>,
+}
+
+impl std::fmt::Debug for HostIdentity {
+    /// 不打印内容（密钥、令牌、配对码）。
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostIdentity")
+            .field("host_key", &"…")
+            .field("host_state", &self.host_state.as_ref().map(|s| s.len()))
+            .field(
+                "trusted_devices",
+                &self.trusted_devices.as_ref().map(|s| s.len()),
+            )
+            .finish()
+    }
+}
+
+/// 身份三件套里每个文件最多多大（超过就不认，免得被塞进巨大的内容）。
+pub const HOST_IDENTITY_FILE_MAX: usize = 256 * 1024;
+
+/// 三件套的文件名。
+pub const HOST_IDENTITY_FILES: [&str; 3] = [HOST_KEY_FILE, HOST_STATE_FILE, TRUSTED_DEVICES_FILE];
+
+/// 数据目录里还没有被控端身份（三个文件都不存在）。
+pub fn host_identity_is_blank(data_dir: &Path) -> bool {
+    HOST_IDENTITY_FILES
+        .iter()
+        .all(|f| !data_dir.join(f).exists())
+}
+
+/// 读出数据目录里的被控端身份（没有 `host.key` 时为 `None`）。只读，不改任何文件；内容会先校验一遍。
+pub fn read_host_identity(data_dir: &Path) -> Result<Option<HostIdentity>, Error> {
+    let read = |name: &str| -> Result<Option<String>, Error> {
+        let p = data_dir.join(name);
+        match std::fs::metadata(&p) {
+            Ok(m) if m.len() > HOST_IDENTITY_FILE_MAX as u64 => {
+                Err(storage_err(&p, "文件太大，不像是 vv远程 写的"))
+            }
+            Ok(_) => std::fs::read_to_string(&p)
+                .map(Some)
+                .map_err(|e| storage_err(&p, e)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(storage_err(&p, e)),
+        }
+    };
+    let Some(host_key) = read(HOST_KEY_FILE)? else {
+        return Ok(None);
+    };
+    let id = HostIdentity {
+        host_key,
+        host_state: read(HOST_STATE_FILE)?,
+        trusted_devices: read(TRUSTED_DEVICES_FILE)?,
+    };
+    validate_host_identity(&id)?;
+    Ok(Some(id))
+}
+
+/// 校验后的身份：按内容解析过，写文件时写重新生成的内容（不原样照抄对方给的字节）。
+struct CheckedIdentity {
+    key: [u8; 32],
+    state: Option<HostState>,
+    trusted: Option<TrustFile>,
+}
+
+fn check_identity(id: &HostIdentity) -> Result<CheckedIdentity, Error> {
+    let bad = |what: &str| Error::InvalidConfig(format!("要导入的被控端身份不对：{what}"));
+    let too_big = |s: &str| s.len() > HOST_IDENTITY_FILE_MAX;
+    if too_big(&id.host_key)
+        || id.host_state.as_deref().is_some_and(too_big)
+        || id.trusted_devices.as_deref().is_some_and(too_big)
+    {
+        return Err(bad("内容太大"));
+    }
+    let key: [u8; 32] = from_hex(&id.host_key)
+        .ok_or_else(|| bad("密钥不是十六进制"))?
+        .try_into()
+        .map_err(|_| bad("密钥长度不对"))?;
+    let state = match &id.host_state {
+        None => None,
+        Some(s) => {
+            let mut st: HostState =
+                serde_json::from_str(s).map_err(|_| bad("host-state.json 格式不对"))?;
+            let ok_code =
+                |c: &str| c.is_empty() || (c.len() <= 32 && c.chars().all(|x| x.is_ascii_digit()));
+            if !ok_code(&st.code)
+                || !ok_code(&st.pairing_code)
+                || st.registrations.iter().any(|r| !ok_code(&r.code))
+                || st.registrations.len() > 64
+            {
+                return Err(bad("host-state.json 里的设备码或配对码不对"));
+            }
+            st.migrate();
+            Some(st)
+        }
+    };
+    let trusted = match &id.trusted_devices {
+        None => None,
+        Some(s) => {
+            let f: TrustFile =
+                serde_json::from_str(s).map_err(|_| bad("trusted-devices.json 格式不对"))?;
+            if f.devices.len() > 1000 {
+                return Err(bad("信任列表太长"));
+            }
+            Some(f)
+        }
+    };
+    Ok(CheckedIdentity {
+        key,
+        state,
+        trusted,
+    })
+}
+
+/// 只校验，不写。
+pub fn validate_host_identity(id: &HostIdentity) -> Result<(), Error> {
+    check_identity(id).map(|_| ())
+}
+
+/// 把身份写进数据目录。只在这里还是空白身份（三个文件都不存在）时才写；先校验内容，写的是按内容重新生成的文件。
+/// 写到哪里由本函数决定（就是 `data_dir` 下那三个固定的文件名），调用方不能指定路径。
+pub fn import_host_identity(data_dir: &Path, id: &HostIdentity) -> Result<(), Error> {
+    let c = check_identity(id)?;
+    if !host_identity_is_blank(data_dir) {
+        return Err(Error::InvalidConfig(
+            "这里已经有被控端身份了，不能再导入".into(),
+        ));
+    }
+    // 先写信任列表和状态，最后写密钥：中途失败时“有没有密钥”仍能说明身份是否完整（没写成密钥时，下次还是空白）。
+    if let Some(t) = &c.trusted {
+        let s = serde_json::to_string_pretty(t).map_err(|e| Error::Storage(e.to_string()))?;
+        write_atomic(&data_dir.join(TRUSTED_DEVICES_FILE), s.as_bytes())?;
+    }
+    if let Some(st) = &c.state {
+        save_host_state(&data_dir.join(HOST_STATE_FILE), st)?;
+    }
+    write_atomic(&data_dir.join(HOST_KEY_FILE), to_hex(&c.key).as_bytes())?;
+    Ok(())
+}
+
 /// 列出主控端记住的被控端。
 pub fn known_hosts(data_dir: &Path) -> Result<Vec<KnownHost>, Error> {
     KnownHosts::new(data_dir.join(KNOWN_HOSTS_FILE)).list()
@@ -656,5 +806,72 @@ mod tests {
         assert!(t.get("aa").is_none());
         assert!(t.add("aa", "x").is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 身份搬家：从一个目录读出，导入另一个空白目录后内容等价；不空白的目录拒绝；坏内容拒绝。
+    #[test]
+    fn host_identity_moves_between_dirs() {
+        let a = tmp();
+        let b = tmp();
+        ensure_dir(&a).unwrap();
+        assert!(host_identity_is_blank(&a));
+        assert!(read_host_identity(&a).unwrap().is_none());
+        let (key, _) = load_or_create_key(&a.join(HOST_KEY_FILE)).unwrap();
+        let mut st = HostState::default();
+        st.record("http://203.0.113.1:7843", &[], "123456789", "tok");
+        st.pairing_code = "654321".into();
+        save_host_state(&a.join(HOST_STATE_FILE), &st).unwrap();
+        TrustStore::new(a.join(TRUSTED_DEVICES_FILE))
+            .add("peer-1", "甲")
+            .unwrap();
+        assert!(!host_identity_is_blank(&a));
+        let id = read_host_identity(&a).unwrap().unwrap();
+        assert!(!format!("{id:?}").contains(&to_hex(&key.to_bytes())));
+
+        import_host_identity(&b, &id).unwrap();
+        let (k2, fresh) = load_or_create_key(&b.join(HOST_KEY_FILE)).unwrap();
+        assert!(!fresh);
+        assert_eq!(k2.to_bytes(), key.to_bytes());
+        let st2 = load_host_state(&b.join(HOST_STATE_FILE));
+        assert_eq!(
+            (st2.code.as_str(), st2.pairing_code.as_str()),
+            ("123456789", "654321")
+        );
+        assert_eq!(trusted_devices(&b).unwrap().len(), 1);
+        // 已经有身份：拒绝，文件不变。
+        assert!(import_host_identity(&b, &id).is_err());
+
+        // 坏内容。
+        let c = tmp();
+        let mut bad = id.clone();
+        bad.host_key = "zz".into();
+        assert!(import_host_identity(&c, &bad).is_err());
+        let mut bad = id.clone();
+        bad.host_key = "00".repeat(31);
+        assert!(import_host_identity(&c, &bad).is_err());
+        let mut bad = id.clone();
+        bad.host_state = Some("{not json".into());
+        assert!(import_host_identity(&c, &bad).is_err());
+        let mut bad = id.clone();
+        bad.host_state = Some(r#"{"code":"../../etc"}"#.into());
+        assert!(import_host_identity(&c, &bad).is_err());
+        let mut bad = id.clone();
+        bad.trusted_devices = Some("[1,2".into());
+        assert!(import_host_identity(&c, &bad).is_err());
+        let mut bad = id.clone();
+        bad.trusted_devices = Some("x".repeat(HOST_IDENTITY_FILE_MAX + 1));
+        assert!(import_host_identity(&c, &bad).is_err());
+        assert!(host_identity_is_blank(&c), "坏内容一个文件都不写");
+        // 只有密钥也行。
+        let only_key = HostIdentity {
+            host_key: id.host_key.clone(),
+            host_state: None,
+            trusted_devices: None,
+        };
+        import_host_identity(&c, &only_key).unwrap();
+        assert!(c.join(HOST_KEY_FILE).exists() && !c.join(HOST_STATE_FILE).exists());
+        for d in [a, b, c] {
+            let _ = std::fs::remove_dir_all(&d);
+        }
     }
 }

@@ -59,6 +59,20 @@ winreg = "0.56"
 # 剪贴板文字的读写（同步剪贴板用）。eframe 的 clipboard 特性已经带进来了这个库，这里只开文字（不要图片），
 # 不增加新的依赖。arboard 是 MIT 或 Apache-2.0 许可，它用的 clipboard-win 是 BSL-1.0。变更计数和“保密内容”标记直接调系统函数（见 platform/windows.rs）。
 arboard = { version = "3.7", default-features = false }
+# 系统服务（完整安装）、目录权限、命名管道的所有者核对：直接调系统函数。tokio、mio、eframe 等已经带进来了
+# 同一版本，这里只是多开几个特性，不增加新的库。声明由微软的元数据自动生成，比手写声明可靠。MIT 或 Apache-2.0 许可。
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_JobObjects",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Services",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+] }
 
 # macOS 的剪贴板（NSPasteboard）：变更计数、内容类型、读写文字。这几个库 eframe 已经带进来了
 # （NSPasteboard 特性也已经开着），这里只是直接使用，不增加新的依赖。objc2、objc2-foundation 是 MIT 许可，objc2-app-kit 是 Zlib 或 Apache-2.0 或 MIT。

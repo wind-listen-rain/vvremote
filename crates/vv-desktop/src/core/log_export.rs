@@ -67,14 +67,27 @@ pub fn export(data_dir: &Path, settings: Option<&Settings>) -> Result<ExportResu
     export_with(data_dir, settings, &ExportOptions::default())
 }
 
-/// 导出日志。
+/// 导出日志（放在 `<数据目录>/exports`）。
 pub fn export_with(
     data_dir: &Path,
     settings: Option<&Settings>,
     opts: &ExportOptions,
 ) -> Result<ExportResult, String> {
+    export_to(data_dir, &data_dir.join(EXPORT_DIR), &[], settings, opts)
+}
+
+/// 导出日志，压缩包放在 `out_dir`；`extra` 是另外要收的日志（压缩包里的文件夹名, 路径），
+/// 同样只收文件名像日志（`.log`、`.log.old`）的普通文件、同样遮盖。后台被控进程用它把系统服务的日志一起收进去，
+/// 放到界面能读的固定位置（见 `core::winsvc::host_service_export_target`）。
+pub fn export_to(
+    data_dir: &Path,
+    out_dir: &Path,
+    extra: &[(String, PathBuf)],
+    settings: Option<&Settings>,
+    opts: &ExportOptions,
+) -> Result<ExportResult, String> {
     let now = LocalTime::now();
-    let out_dir = data_dir.join(EXPORT_DIR);
+    let out_dir = out_dir.to_path_buf();
     std::fs::create_dir_all(&out_dir)
         .map_err(|e| format!("无法创建文件夹 {}：{e}", out_dir.display()))?;
     let zip_path = unique_path(&out_dir, &format!("{EXPORT_PREFIX}{}", now.stamp()));
@@ -88,7 +101,7 @@ pub fn export_with(
         }
     };
     let secrets = Secrets::gather(data_dir, settings);
-    let r = write_zip(&part, data_dir, settings, &secrets, opts, &now);
+    let r = write_zip(&part, data_dir, extra, settings, &secrets, opts, &now);
     let (files, skipped) = match r {
         Ok(x) => x,
         Err(e) => {
@@ -179,7 +192,7 @@ struct Entry {
 }
 
 /// 白名单：要导出的日志（已去重，只含实际存在的普通文件）。
-fn export_entries(data_dir: &Path) -> Vec<Entry> {
+fn export_entries(data_dir: &Path, extra: &[(String, PathBuf)]) -> Vec<Entry> {
     let mut out: Vec<Entry> = Vec::new();
     let mut seen = HashSet::new();
     let mut add = |dir: &str, p: PathBuf| {
@@ -229,6 +242,19 @@ fn export_entries(data_dir: &Path) -> Vec<Entry> {
                 }
             }
             _ => {}
+        }
+    }
+    // 3. 调用方另给的（例如系统服务的日志）：文件名同样要像日志；压缩包里的文件夹名只用字母、数字和连字符。
+    for (dir, p) in extra {
+        let ok_dir = !dir.is_empty()
+            && dir
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+        let ok_name = p
+            .file_name()
+            .is_some_and(|n| is_log_name(&n.to_string_lossy()));
+        if ok_dir && ok_name {
+            add(dir, p.clone());
         }
     }
     out
@@ -382,6 +408,7 @@ fn mask_after(text: &str, marker: &str, span: impl Fn(&str) -> usize) -> String 
 fn write_zip(
     part: &Path,
     data_dir: &Path,
+    extra: &[(String, PathBuf)],
     settings: Option<&Settings>,
     secrets: &Secrets,
     opts: &ExportOptions,
@@ -393,7 +420,7 @@ fn write_zip(
         .compression_method(zip::CompressionMethod::Deflated)
         .last_modified_time(now.zip_time())
         .large_file(false);
-    let entries = export_entries(data_dir);
+    let entries = export_entries(data_dir, extra);
 
     // 总量超限时舍弃最旧的文件：按修改时间从新到旧分配额度。
     let mut by_age: Vec<(usize, std::time::SystemTime, u64)> = entries
@@ -769,6 +796,43 @@ mod tests {
         let t = LocalTime::from_unix(0, -5 * 3600 - 1800);
         assert_eq!(t.stamp(), "19691231-183000");
         assert!(t.display().ends_with("UTC-5:30）"));
+    }
+
+    /// 另给的日志（系统服务的）：只收文件名像日志的普通文件，压缩包里的文件夹名只能是简单的英文名。
+    #[test]
+    fn extra_entries_are_filtered() {
+        let d = std::env::temp_dir().join(format!("vv-extra-{}", rand::random::<u32>()));
+        std::fs::create_dir_all(d.join("data")).unwrap();
+        std::fs::create_dir_all(d.join("logs")).unwrap();
+        std::fs::write(d.join("logs/service.log"), "ok").unwrap();
+        std::fs::write(d.join("logs/service.log.old"), "old").unwrap();
+        std::fs::write(d.join("logs/secret.key"), "no").unwrap();
+        let extra = vec![
+            ("service".to_string(), d.join("logs/service.log.old")),
+            ("service".to_string(), d.join("logs/service.log")),
+            ("service".to_string(), d.join("logs/secret.key")),
+            ("../x".to_string(), d.join("logs/service.log")),
+            ("service".to_string(), d.join("logs/missing.log")),
+        ];
+        let names: Vec<String> = export_entries(&d.join("data"), &extra)
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        assert_eq!(
+            names,
+            vec!["service/service.log.old", "service/service.log"]
+        );
+        let r = export_to(
+            &d.join("data"),
+            &d.join("exports"),
+            &extra,
+            None,
+            &ExportOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(r.zip_path.parent().unwrap(), d.join("exports"));
+        assert_eq!(r.files, 2);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

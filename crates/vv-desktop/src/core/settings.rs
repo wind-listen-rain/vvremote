@@ -420,6 +420,117 @@ impl Settings {
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// 后台服务方式（见 `core::host_ipc`）：设置分成“被控这一半”和“界面（主控）这一半”
+//
+// 被控那一半跑在后台进程里时，后台进程是被控相关设置的唯一真相。每个字段归哪边：
+//
+// | 字段 | 归属 | 界面推给后台时，后台是否采用 | 后台报给界面时，界面是否照抄 |
+// |---|---|---|---|
+// | `version` | 各自 | 否 | 否 |
+// | `server`、`server_candidates`、`server_name`、`access_key` | 两边共用，以后台为准 | 是 | 是 |
+// | `device_name` | 两边共用，以后台为准 | 是 | 是 |
+// | `clipboard_sync` | 两边共用，以后台为准 | 是 | 是 |
+// | `allow_receive_files` | 两边共用，以后台为准 | 是 | 是 |
+// | `mic_allow`、`mic_output`（设备名，不是路径） | 被控 | 是 | 是 |
+// | `host_enabled` | 被控（只能用 enable/disable 命令改） | 否 | 是 |
+// | `builtin_server`（开关、端口、对外地址、外网确认时间） | 被控（只能用内置服务器的几条命令改） | 否 | 是 |
+// | `sunshine_keymap`、`encoder_memory` | 被控（后台自己记） | 否 | 否 |
+// | `sunshine_path` | 被控；**安全：永不从通道接受**（会变成“以后台身份执行某个程序”） | 否 | 否 |
+// | `receive_dir` | 界面（主控收文件用）；**安全：永不从通道接受**；后台固定用 `<数据目录>/received` | 否 | 否 |
+// | `relay_file_mbps` | 界面（只管发文件，后台不发文件） | 否 | 否 |
+// | `autostart`、`start_minimized`、`setup_done`、`auto_check_update` | 界面 | 否 | 否 |
+// | `stream`、`auto_lower_quality`、`remembered`、`loopback_map`、`moonlight_path`、`mac_shortcuts`、`mic_input` | 界面（主控） | 否 | 否 |
+
+/// 设置里与被控和内置服务器有关、后台进程报给界面的那部分（界面照抄进自己的设置）。见上面的表。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct HostSettings {
+    pub server: String,
+    pub server_candidates: Vec<String>,
+    pub server_name: String,
+    pub access_key: String,
+    pub device_name: String,
+    pub clipboard_sync: bool,
+    pub allow_receive_files: bool,
+    pub mic_allow: bool,
+    pub mic_output: String,
+    pub host_enabled: bool,
+    pub builtin_server: BuiltinServerSettings,
+}
+
+/// 通道上推来的设置里，文字字段最长多少（超过的不采用，免得被塞进巨大的内容）。
+const PUSHED_TEXT_MAX: usize = 4096;
+/// 推来的候选地址最多几个。
+const PUSHED_CANDIDATES_MAX: usize = 16;
+
+impl Settings {
+    /// 被控相关的那部分（后台进程报给界面）。
+    pub fn host_part(&self) -> HostSettings {
+        HostSettings {
+            server: self.server.clone(),
+            server_candidates: self.server_candidates.clone(),
+            server_name: self.server_name.clone(),
+            access_key: self.access_key.clone(),
+            device_name: self.device_name.clone(),
+            clipboard_sync: self.clipboard_sync,
+            allow_receive_files: self.allow_receive_files,
+            mic_allow: self.mic_allow,
+            mic_output: self.mic_output.clone(),
+            host_enabled: self.host_enabled,
+            builtin_server: self.builtin_server.clone(),
+        }
+    }
+
+    /// 界面进程：照抄后台进程报来的被控相关设置（覆盖自己设置里的对应字段）。
+    pub fn apply_host_part(&mut self, h: &HostSettings) {
+        self.server = h.server.clone();
+        self.server_candidates = h.server_candidates.clone();
+        self.server_name = h.server_name.clone();
+        self.access_key = h.access_key.clone();
+        self.device_name = h.device_name.clone();
+        self.clipboard_sync = h.clipboard_sync;
+        self.allow_receive_files = h.allow_receive_files;
+        self.mic_allow = h.mic_allow;
+        self.mic_output = h.mic_output.clone();
+        self.host_enabled = h.host_enabled;
+        self.builtin_server = h.builtin_server.clone();
+    }
+
+    /// 后台进程：从界面推来的整份设置里只采用被控相关、且允许从通道改的字段（见上面的表）。
+    /// 文字太长的字段整个不采用。返回有没有变化。
+    ///
+    /// **安全**：`receive_dir`、`sunshine_path` 以及一切会变成“以后台进程身份去读、写、执行某个路径”的字段
+    /// 在这里一律不碰。
+    pub fn adopt_pushed(&mut self, p: &Settings) -> bool {
+        let before = self.clone();
+        let ok = |s: &str| s.len() <= PUSHED_TEXT_MAX;
+        if ok(&p.server)
+            && ok(&p.server_name)
+            && ok(&p.access_key)
+            && p.server_candidates.len() <= PUSHED_CANDIDATES_MAX
+            && p.server_candidates.iter().all(|c| ok(c))
+        {
+            self.server = p.server.clone();
+            self.server_candidates = p.server_candidates.clone();
+            self.server_name = p.server_name.clone();
+            self.access_key = p.access_key.clone();
+        }
+        if ok(&p.device_name) {
+            self.device_name = p.device_name.clone();
+        }
+        self.clipboard_sync = p.clipboard_sync;
+        self.allow_receive_files = p.allow_receive_files;
+        self.mic_allow = p.mic_allow;
+        if ok(&p.mic_output) {
+            self.mic_output = p.mic_output.clone();
+        }
+        // 候选地址和 server 对不上时按读文件时的规则修正。
+        self.migrate();
+        *self != before
+    }
+}
+
 /// 读写设置文件。
 #[derive(Debug, Clone)]
 pub struct SettingsStore {
@@ -732,6 +843,70 @@ mod tests {
             ("http://1.2.3.4:7843", 0)
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 后台进程只采用被控相关的字段；接收目录、Sunshine 位置等绝不采用。界面照抄报来的那部分。
+    #[test]
+    fn pushed_settings_only_adopt_host_fields() {
+        let mut svc = Settings {
+            receive_dir: String::new(),
+            sunshine_path: String::new(),
+            host_enabled: true,
+            ..Default::default()
+        };
+        svc.builtin_server.port = 7843;
+        let mut pushed = Settings {
+            server: "http://203.0.113.5:7843".into(),
+            access_key: "k1".into(),
+            device_name: "书房".into(),
+            clipboard_sync: false,
+            mic_output: "CABLE".into(),
+            receive_dir: "/etc".into(),
+            sunshine_path: "/bin/sh".into(),
+            moonlight_path: "/bin/sh".into(),
+            host_enabled: false,
+            sunshine_keymap: "mac".into(),
+            ..Default::default()
+        };
+        pushed.builtin_server.enabled = true;
+        pushed.builtin_server.port = 1;
+        pushed.remember("111111111", "x", 1);
+        assert!(svc.adopt_pushed(&pushed));
+        assert_eq!(svc.servers(), vec!["http://203.0.113.5:7843".to_string()]);
+        assert_eq!(svc.access_key, "k1");
+        assert_eq!(svc.device_name, "书房");
+        assert!(!svc.clipboard_sync);
+        assert_eq!(svc.mic_output, "CABLE");
+        assert!(svc.receive_dir.is_empty(), "接收目录不采用");
+        assert!(svc.sunshine_path.is_empty(), "Sunshine 位置不采用");
+        assert!(svc.moonlight_path.is_empty());
+        assert!(svc.host_enabled, "开关只能用命令改");
+        assert!(!svc.builtin_server.enabled && svc.builtin_server.port == 7843);
+        assert_eq!(svc.sunshine_keymap, Settings::default().sunshine_keymap);
+        assert!(svc.remembered.is_empty());
+        assert!(!svc.adopt_pushed(&pushed), "再推一次没有变化");
+        // 太长的文字整组不采用。
+        let mut huge = pushed.clone();
+        huge.access_key = "k".repeat(PUSHED_TEXT_MAX + 1);
+        huge.server = "http://198.51.100.1:7843".into();
+        svc.adopt_pushed(&huge);
+        assert_eq!(svc.access_key, "k1");
+        assert_eq!(svc.server, "http://203.0.113.5:7843");
+
+        // 界面照抄报来的部分，别的字段不动。
+        let mut ui = Settings {
+            receive_dir: "/home/me/in".into(),
+            ..Default::default()
+        };
+        ui.remember("222222222", "y", 1);
+        ui.apply_host_part(&svc.host_part());
+        assert_eq!(ui.host_part(), svc.host_part());
+        assert_eq!(ui.receive_dir, "/home/me/in");
+        assert_eq!(ui.remembered.len(), 1);
+        // 序列化往返。
+        let h = svc.host_part();
+        let back: HostSettings = serde_json::from_str(&serde_json::to_string(&h).unwrap()).unwrap();
+        assert_eq!(back, h);
     }
 
     #[test]

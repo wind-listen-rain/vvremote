@@ -141,6 +141,11 @@ pub fn controller_log(b: InputBlock) -> &'static str {
 
 /// 根据查到的事实判断是否受阻。说不准的一律当作没有受阻。
 pub fn classify(f: &InputFacts) -> Option<Blocked> {
+    // 本进程是 SYSTEM（Windows 完整安装：系统服务在用户的会话里以 SYSTEM 身份拉起的后台进程，
+    // Sunshine 也是 SYSTEM）：权限确认框、锁屏所在的安全桌面和管理员窗口都拦不住它，一律不算受阻。
+    if f.self_level.is_some_and(|l| l >= level::SYSTEM) {
+        return None;
+    }
     match &f.desktop {
         InputDesktop::Name(n) if !n.eq_ignore_ascii_case("Default") => {
             return Some(Blocked::SecureDesktop);
@@ -330,6 +335,14 @@ mod tests {
                 assert_eq!(
                     classify(&facts(sl, se, fg, d.clone())),
                     Some(Blocked::SecureDesktop),
+                    "{d:?}"
+                );
+            }
+            // 但本进程是 SYSTEM（完整安装的后台进程）时安全桌面也拦不住它：不算。
+            for fg in [lv(PROTECTED), Foreground::AccessDenied { exe: None }] {
+                assert_eq!(
+                    classify(&facts(Some(SYSTEM), Some(true), fg, d.clone())),
+                    None,
                     "{d:?}"
                 );
             }

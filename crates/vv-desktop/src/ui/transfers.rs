@@ -300,6 +300,10 @@ fn drop_target(st: &CoreState) -> Result<(String, String), &'static str> {
             Some(why) => Err(why),
         };
     }
+    if st.host_service.is_some() && !st.host.connected.is_empty() {
+        // 后台服务方式：连着本机的设备由后台进程负责，不能从这里发文件。
+        return Err(crate::core::host_ipc::REMOTE_NO_SEND);
+    }
     let candidates: Vec<_> = st
         .host
         .connected

@@ -696,8 +696,14 @@ footer a:hover { color: var(--text); }
 <!-- ======================= 新功能 ======================= -->
 <section id="new">
   <div class="wrap">
-    <h2 class="h2 center reveal" data-i18n="new.h2">新加入的三样。</h2>
-    <div class="feat feat-3">
+    <h2 class="h2 center reveal" data-i18n="new.h2">新加入的四样。</h2>
+    <div class="feat">
+      <div class="card reveal">
+        <svg viewBox="0 0 36 36" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="7" y="16" width="22" height="16" rx="2.5"/><path d="M12 16v-4a6 6 0 0 1 12 0v4"/><path d="M18 22.5v4"/></svg>
+        <h3 data-i18n="new.svc.h3">锁屏也能控制</h3>
+        <p data-i18n="new.svc.p">弹出权限确认框、锁屏，甚至重启后停在登录界面，对方照样能看到、能点，还能远程输密码登录。</p>
+        <p class="sub" data-i18n="new.svc.sub">Windows 上，安装时选“完整安装”，需要管理员权限。只适合自己的电脑。</p>
+      </div>
       <div class="card reveal">
         <svg viewBox="0 0 36 36" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="7" width="20" height="14" rx="2"/><path d="M12.5 21v5M8.5 26h8"/><rect x="25" y="10" width="9" height="16" rx="2"/><path d="M29.5 23.5h0"/></svg>
         <h3><span data-i18n="new.ext.h3">把平板当副屏</span><span class="beta" data-i18n="new.beta">测试中</span></h3>
@@ -713,11 +719,11 @@ footer a:hover { color: var(--text); }
       <div class="card reveal">
         <svg viewBox="0 0 36 36" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 25v-9a8 8 0 0 1 16 0v9l3 3H7z"/><path d="M15 31a3 3 0 0 0 6 0"/></svg>
         <h3 data-i18n="new.upd.h3">新版本提醒</h3>
-        <p data-i18n="new.upd.p">有新版本时，程序里会提示一句，点一下去下载页。</p>
+        <p data-i18n="new.upd.p">有新版本时，程序里会提示一句，点一下去官网的下载区。</p>
         <p class="sub" data-i18n="new.upd.sub">只提醒，不会自己下载或安装；可以在设置里关掉。</p>
       </div>
     </div>
-    <p class="fine center reveal" style="margin-left:auto;margin-right:auto" data-i18n="new.note">副屏和麦克风还在测试，两边都要更新到 0.4.0。</p>
+    <p class="fine center reveal" style="margin-left:auto;margin-right:auto" data-i18n="new.note">副屏和麦克风还在测试，两边都要是 0.4.0 或更新的版本。</p>
   </div>
 </section>
 
@@ -942,8 +948,11 @@ footer a:hover { color: var(--text); }
     "feat.8.h3": "Open source. Check for yourself.",
     "feat.8.p": "All the code is public. No accounts, no official server.",
 
-    "new.h2": "Three new things.",
+    "new.h2": "Four new things.",
     "new.beta": "Beta",
+    "new.svc.h3": "Control it even when locked",
+    "new.svc.p": "Permission prompts, the lock screen, even the sign-in screen after a restart: you can still see them, click them, and type the password to sign in remotely.",
+    "new.svc.sub": "On Windows, choose “Full install” when installing. Needs administrator rights. Only for your own computer.",
     "new.ext.h3": "Tablet as a second screen",
     "new.ext.p": "A tablet or another computer can become an extra screen for the computer you control. Just tick “Use as a second screen” when you connect.",
     "new.ext.sub": "A Mac host needs nothing extra. A Windows host needs the open-source Virtual Display Driver installed first. No sound in this mode.",
@@ -951,9 +960,9 @@ footer a:hover { color: var(--text); }
     "new.mic.p": "Talk into your tablet or computer, and your voice comes out on the computer you control, just like a microphone there. Good for meetings and voice chat.",
     "new.mic.sub": "The host needs a virtual audio cable installed first (for example VB-CABLE). It's off for each new connection; turn it on when you need it.",
     "new.upd.h3": "Update alerts",
-    "new.upd.p": "When a new version is out, the app tells you. One click takes you to the download page.",
+    "new.upd.p": "When a new version is out, the app tells you. One click takes you to the download section of this website.",
     "new.upd.sub": "It only tells you. It never downloads or installs anything on its own, and you can turn it off in Settings.",
-    "new.note": "Second screen and microphone are in beta. Both sides need version 0.4.0.",
+    "new.note": "Second screen and microphone are in beta. Both sides need version 0.4.0 or later.",
 
     "dev.h2": "Windows, Mac, Android tablets.",
     "dev.both": "Control other computers, or be controlled",

@@ -12,12 +12,12 @@ use vv_agent::{
 use vv_proto::session::{extend_state, keymap_reason};
 
 use super::app::MarkRole;
-use super::app::{HostCmd, Inner};
+use super::app::{CoreConfig, HostCmd, Inner};
 use super::errors::{friendly, retryable};
 use super::extend::{self, DisplayBackend, ScreenGuard, ScreenHooks};
 use super::input_guard::{self, Blocked, Debouncer};
 use super::keymap;
-use super::settings::{EncoderMemory, now_unix};
+use super::settings::{EncoderMemory, Settings, now_unix};
 use super::state::{ConnectedPeer, ExtendDriver, HostPhase, HostView, InputNotice, TrustedPeer};
 use super::sunshine::{self, SunEvent, SunEventFn, SunshineStatus, SupervisorHandle};
 use crate::platform;
@@ -40,11 +40,16 @@ fn bye(inner: &Inner) -> String {
 pub const ENV_SUNSHINE_CONF_EXTRA: &str = "VV_SUNSHINE_CONF_EXTRA";
 
 /// 组装 Sunshine 的附加配置：平台相关的几项、记住的编码器（有的话）、键位方案（需要时）、开发用的追加项。
+///
+/// `allow_env` 为假时不读开发用的环境变量 [`ENV_SUNSHINE_CONF_EXTRA`]：后台被控进程（`host-service`）的发布版
+/// 将来以 SYSTEM 身份运行，Sunshine 的配置只能由程序自己按固定逻辑生成，不能让环境变量往里塞任意配置项
+/// （例如改日志、改文件位置）。判断见 `core::host_ipc::env_overrides_allowed`。
 fn sunshine_extra(
     base: &[(String, String)],
     encoder: Option<&str>,
     scheme: &str,
     swap_here: bool,
+    allow_env: bool,
 ) -> Vec<(String, String)> {
     let mut v = base.to_vec();
     if let Some(e) = encoder {
@@ -53,7 +58,7 @@ fn sunshine_extra(
     if let Some(k) = keymap::keybindings(scheme, swap_here) {
         v.push(("keybindings".into(), k));
     }
-    if let Ok(extra) = std::env::var(ENV_SUNSHINE_CONF_EXTRA) {
+    if allow_env && let Ok(extra) = std::env::var(ENV_SUNSHINE_CONF_EXTRA) {
         for kv in extra.split(';') {
             if let Some((k, val)) = kv.split_once('=')
                 && !k.trim().is_empty()
@@ -75,6 +80,8 @@ struct ConfWriter {
     base_extra: Vec<(String, String)>,
     encoder: Option<String>,
     swap_here: bool,
+    /// 读不读开发用的环境变量追加项（见 [`sunshine_extra`]）。
+    allow_env: bool,
 }
 
 impl ConfWriter {
@@ -93,6 +100,7 @@ impl ConfWriter {
             self.encoder.as_deref(),
             scheme,
             self.swap_here,
+            self.allow_env,
         );
         extra.extend(display.iter().cloned());
         let refs: Vec<(&str, &str)> = extra
@@ -522,6 +530,16 @@ fn set_off(inner: &Inner) {
     });
 }
 
+/// 设置里的 Sunshine 位置。后台被控进程（发布版）一律不看它：以高权限运行的程序只从本程序自己的安装目录里找
+/// （数据目录里的设置文件在完整安装时虽然只有管理员能改，也不留这个口子）。调试版照看（开发、测试用）。
+fn sunshine_setting<'a>(cfg: &CoreConfig, settings: &'a Settings) -> &'a str {
+    if cfg.host_service && !cfg!(debug_assertions) {
+        ""
+    } else {
+        &settings.sunshine_path
+    }
+}
+
 pub(crate) async fn run(inner: Arc<Inner>, mut rx: mpsc::UnboundedReceiver<HostCmd>) {
     let settings = inner.settings();
     let trusted = inner.load_trusted();
@@ -540,7 +558,10 @@ pub(crate) async fn run(inner: Arc<Inner>, mut rx: mpsc::UnboundedReceiver<HostC
     // 1. 找到 Sunshine。
     let program = match inner.cfg.sunshine_program.clone() {
         Some(p) => p,
-        None => match platform::locate_sunshine(&settings.sunshine_path) {
+        None => match platform::locate_sunshine_with(
+            sunshine_setting(&inner.cfg, &settings),
+            inner.env_overrides_allowed(),
+        ) {
             Ok(p) => p,
             Err(msg) => return fail(&inner, msg),
         },
@@ -647,6 +668,7 @@ pub(crate) async fn run(inner: Arc<Inner>, mut rx: mpsc::UnboundedReceiver<HostC
         base_extra,
         encoder: using_mem.clone(),
         swap_here,
+        allow_env: inner.env_overrides_allowed(),
     };
     let setup = match conf.write(&cur_scheme).await {
         Ok(s) => s,

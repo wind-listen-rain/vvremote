@@ -30,10 +30,124 @@ use other as imp;
 pub use imp::{
     admin_status, attach_parent_console, check_sunshine_folder, cjk_fonts, configure_command,
     default_server_bin, gpu_names, input_probe, kill_stale_sunshine, moonlight_workdir,
-    open_folder, open_url, os_description, pid_alive, prepare_sunshine, relaunch_as_admin,
-    request_close, reveal_file, set_autostart, sunshine_extra_config, sunshine_spawner,
-    system_clipboard,
+    os_description, pid_alive, prepare_sunshine, request_close, sunshine_extra_config,
+    sunshine_spawner, system_clipboard,
 };
+
+#[cfg(windows)]
+pub mod service_windows;
+
+// ---------------------------------------------------------------------------------------------
+// 后台被控进程里的两道闸
+//
+// 后台被控进程（`host-service`）在完整安装下以 SYSTEM 身份运行在用户的会话里：它弹出来的任何窗口、
+// 打开的任何文件夹或网页都是以 SYSTEM 身份运行的，等于给了用户一个提权的入口；它读的环境变量也可能
+// 决定它去执行哪个程序、读写哪个目录。所以 `main` 在启动后台被控进程时先关上这两道闸，下面的函数在闸关着时
+// 什么都不做（只记一行日志）。核心里对应的方法另外也各自检查（见 `Core` 里 `cfg.host_service` 的判断）。
+
+static NO_UI_ACTIONS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static ENV_LOCKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 从此本进程不再打开任何窗口、对话框、文件夹、网页，不再启动“以管理员身份运行”，不改开机自启。
+pub fn forbid_ui_actions() {
+    NO_UI_ACTIONS.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// 闸是否关着。
+pub fn ui_actions_forbidden() -> bool {
+    NO_UI_ACTIONS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// 从此本进程不再读会改变“执行哪个程序、读写哪个目录”的环境变量（`VV_DATA_DIR`、`VV_SUNSHINE`、
+/// `VV_MOONLIGHT`、`VV_SUNSHINE_INSTALL_DIR`）。
+pub fn lock_env_overrides() {
+    ENV_LOCKED.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// 环境变量覆盖项是否被锁住。
+pub fn env_locked() -> bool {
+    ENV_LOCKED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+fn refused(what: &str) -> bool {
+    if ui_actions_forbidden() {
+        tracing::warn!("[安全] 后台被控进程不{what}，已忽略");
+        true
+    } else {
+        false
+    }
+}
+
+/// 用系统默认浏览器打开网址（只用于程序里写死的地址）。后台被控进程里什么都不做。
+pub fn open_url(url: &str) {
+    if !refused("打开网页") {
+        imp::open_url(url);
+    }
+}
+
+/// 用系统的文件管理器打开文件夹。后台被控进程里什么都不做。
+pub fn open_folder(path: &Path) {
+    if !refused("打开文件夹") {
+        imp::open_folder(path);
+    }
+}
+
+/// 打开文件所在的文件夹并选中它。后台被控进程里什么都不做。
+pub fn reveal_file(path: &Path) {
+    if !refused("打开文件夹") {
+        imp::reveal_file(path);
+    }
+}
+
+/// 打开或关闭开机自启。后台被控进程里不做（返回错误）。
+pub fn set_autostart(enable: bool) -> Result<(), String> {
+    if refused("改开机自启") {
+        return Err("后台服务不能改开机自启".into());
+    }
+    imp::set_autostart(enable)
+}
+
+/// 以管理员身份重新启动本程序。后台被控进程里不做。
+pub fn relaunch_as_admin(args: &[std::ffi::OsString]) -> Result<(), RelaunchError> {
+    if refused("以管理员身份重新启动") {
+        return Err(RelaunchError::Unsupported);
+    }
+    imp::relaunch_as_admin(args)
+}
+
+/// 完整安装（有系统服务）时界面要连的后台服务：只在 Windows 上、注册表里登记了完整安装、
+/// 而且当前程序就在登记的安装目录里时才有（见 `core::winsvc::service_pipe_for`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceInstallInfo {
+    /// 后台进程的命名管道名。
+    pub pipe: String,
+    /// 后台进程导出日志的固定位置（`%ProgramData%\vvremote\exports`）。
+    pub exports_dir: Option<PathBuf>,
+}
+
+/// 见 [`ServiceInstallInfo`]。其它系统上总是 `None`。
+pub fn installed_service_mode() -> Option<ServiceInstallInfo> {
+    #[cfg(windows)]
+    {
+        service_windows::installed_service_mode()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// 本进程是不是以 LocalSystem（SYSTEM）身份运行。只有 Windows 上可能是。
+pub fn running_as_system() -> bool {
+    #[cfg(windows)]
+    {
+        service_windows::running_as_system()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
 
 /// 本机的副屏后端（虚拟屏怎么建）：macOS 用 `CGVirtualDisplay`，Windows 用用户自己装的 Virtual Display Driver，
 /// 其它系统不支持。`data_dir` 是数据目录（Windows 后端在里面放崩溃恢复记号）。
@@ -96,6 +210,9 @@ pub const HOST_NEEDS_PRIVACY_SETUP: bool = cfg!(target_os = "macos");
 
 /// 打开系统设置里对应的那一页（只有 macOS 上有动作）。
 pub fn open_privacy_settings(pane: PrivacyPane) {
+    if refused("打开系统设置") {
+        return;
+    }
     #[cfg(target_os = "macos")]
     imp::open_privacy_settings(pane);
     #[cfg(not(target_os = "macos"))]
@@ -118,6 +235,9 @@ pub fn installed_host_service() -> Option<PathBuf> {
 /// 弹系统的“选择文件”对话框（可以多选），返回选中的文件；用户取消时为 `None`。
 /// 只在 macOS、Windows 上有（用 rfd），其它系统总是 `None`。会阻塞调用的线程直到对话框关闭。
 pub fn pick_files(title: &str) -> Option<Vec<PathBuf>> {
+    if refused("弹出选择文件的对话框") {
+        return None;
+    }
     #[cfg(any(target_os = "macos", windows))]
     {
         rfd::FileDialog::new().set_title(title).pick_files()
@@ -131,6 +251,9 @@ pub fn pick_files(title: &str) -> Option<Vec<PathBuf>> {
 
 /// 弹系统的“选择文件夹”对话框，从 `start` 开始；用户取消时为 `None`。只在 macOS、Windows 上有。
 pub fn pick_folder(title: &str, start: &Path) -> Option<PathBuf> {
+    if refused("弹出选择文件夹的对话框") {
+        return None;
+    }
     #[cfg(any(target_os = "macos", windows))]
     {
         let mut d = rfd::FileDialog::new().set_title(title);
@@ -420,7 +543,7 @@ pub fn primary_ipv4() -> Result<Ipv4Addr, String> {
 /// 数据目录：环境变量 `VV_DATA_DIR`，否则与连接库相同（`~/.vv`，Windows 为 `%USERPROFILE%\.vv`）。
 pub fn default_data_dir() -> PathBuf {
     std::env::var_os(ENV_DATA_DIR)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && !env_locked())
         .map(PathBuf::from)
         .unwrap_or_else(vv_agent::default_dir)
 }
@@ -434,7 +557,7 @@ pub fn exe_dir() -> PathBuf {
 }
 
 fn pick(env: &str, setting: &str, default: PathBuf) -> PathBuf {
-    if let Some(v) = std::env::var_os(env).filter(|s| !s.is_empty()) {
+    if let Some(v) = std::env::var_os(env).filter(|s| !s.is_empty() && !env_locked()) {
         return PathBuf::from(v);
     }
     if !setting.trim().is_empty() {
@@ -445,7 +568,19 @@ fn pick(env: &str, setting: &str, default: PathBuf) -> PathBuf {
 
 /// Sunshine 程序：环境变量 `VV_SUNSHINE` > 设置 > 默认位置。
 pub fn locate_sunshine(setting: &str) -> Result<PathBuf, String> {
-    let p = pick(ENV_SUNSHINE, setting, imp::default_sunshine());
+    locate_sunshine_with(setting, true)
+}
+
+/// 同 [`locate_sunshine`]；`allow_env` 为假时不看环境变量 `VV_SUNSHINE`（后台被控进程的发布版：
+/// 不让环境变量决定以高权限运行哪个程序，见 `core::host_ipc::env_overrides_allowed`）。
+pub fn locate_sunshine_with(setting: &str, allow_env: bool) -> Result<PathBuf, String> {
+    let p = if allow_env {
+        pick(ENV_SUNSHINE, setting, imp::default_sunshine())
+    } else if !setting.trim().is_empty() {
+        PathBuf::from(setting.trim())
+    } else {
+        imp::default_sunshine()
+    };
     if p.is_file() {
         Ok(p)
     } else {
@@ -478,7 +613,8 @@ pub fn computer_name() -> String {
     NAME.get_or_init(|| {
         let n = imp::computer_name().unwrap_or_else(vv_agent::default_device_name);
         let n = vv_proto::session::sanitize_name(&n);
-        if n == "未命名设备" {
+        // 后台被控进程不启动别的程序（见 forbid_ui_actions），这里也不去问 hostname。
+        if n == "未命名设备" && !ui_actions_forbidden() {
             std::process::Command::new("hostname")
                 .output()
                 .ok()

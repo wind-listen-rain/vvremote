@@ -8,6 +8,7 @@ pub mod child;
 mod controller_role;
 pub mod errors;
 pub mod extend;
+pub mod host_ipc;
 mod host_role;
 pub mod input_guard;
 pub mod keymap;
@@ -21,7 +22,8 @@ pub mod state;
 pub mod sunshine;
 pub mod update;
 pub mod vdd;
+pub mod winsvc;
 
-pub use app::{Core, CoreConfig, CoreEvent, Mark, MarkRole, Milestone};
+pub use app::{Core, CoreConfig, CoreEvent, HostBackend, Mark, MarkRole, Milestone};
 pub use settings::{Settings, SettingsStore};
 pub use state::CoreState;

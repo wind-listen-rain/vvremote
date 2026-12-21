@@ -501,6 +501,180 @@ pub async fn run_connect(
     code
 }
 
+/// `--headless host-service`：后台被控进程。在本机通道上提供服务，按数据目录里的设置恢复上次的状态
+/// （“把这台电脑当服务器”、“允许控制本机”），直到收到退出信号或通道上的 `shutdown`，然后正常收尾。
+///
+/// 不把进度打印到屏幕上（进度里有配对码；将来作为系统服务运行时也没有屏幕），日志文件照常写（不含配对码和密钥）。
+///
+/// `sec` 是通道的访问控制：一般是“只允许当前用户”；Windows 完整安装时（以 SYSTEM 身份运行）由 `main`
+/// 按注册表里登记的账号生成（见 `core::winsvc::pipe_sddl`）。
+pub async fn run_host_service(
+    core: Core,
+    addr: crate::core::host_ipc::IpcAddr,
+    sec: crate::core::host_ipc::IpcSecurity,
+) -> i32 {
+    use crate::core::host_ipc;
+    let p = Printer { t0: Instant::now() };
+    let mut svc = match host_ipc::serve(core.clone(), &addr, &sec).await {
+        Ok(s) => s,
+        Err(e) => {
+            p.line(&format!("失败：{e}"));
+            tracing::error!("[通道] 后台服务没能启动：{e}");
+            return 1;
+        }
+    };
+    tracing::info!(
+        "[通道] 后台被控进程在运行：通道 {addr}，数据目录 {}",
+        core.config().data_dir.display()
+    );
+    p.line(&format!(
+        "后台被控进程在运行：通道 {addr}（数据目录 {}）",
+        core.config().data_dir.display()
+    ));
+    host_ipc::restore_from_settings(&core);
+    let mut quit = crate::platform::quit_signals();
+    tokio::select! {
+        Some(sig) = quit.recv() => {
+            tracing::info!("收到 {sig}，后台被控进程按正常流程退出");
+            p.line(&format!("收到 {sig}，正在退出…"));
+        }
+        _ = svc.shutdown_requested() => {
+            p.line("收到 shutdown 命令，正在退出…");
+        }
+    }
+    svc.stop().await;
+    core.shutdown(Duration::from_secs(20)).await;
+    tracing::info!("[通道] 后台被控进程已退出");
+    p.line("已退出");
+    0
+}
+
+/// `host-ctl` 要做的事。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum CtlAction {
+    /// 打印状态摘要
+    Status,
+    /// 打开“允许控制本机”
+    Enable,
+    /// 关闭“允许控制本机”
+    Disable,
+    /// 换一个配对码
+    Regenerate,
+    /// 让后台被控进程正常退出
+    Shutdown,
+}
+
+/// `--headless host-ctl`：连上后台被控进程的通道做一件事。返回 0 成功，1 失败。
+///
+/// `verify_owner`：先核对命名管道的所有者（Windows 完整安装时，见 `host_ipc::ConnectOptions`）。
+pub async fn run_host_ctl(
+    addr: &crate::core::host_ipc::IpcAddr,
+    action: CtlAction,
+    show_pairing_code: bool,
+    verify_owner: bool,
+) -> i32 {
+    use crate::core::host_ipc::{Command, Conn, ConnectOptions};
+    let mut c = match Conn::open_with(addr, ConnectOptions { verify_owner }).await {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("连不上后台被控进程（{addr}）：{e}");
+            return 1;
+        }
+    };
+    let cmd = match action {
+        CtlAction::Status => None,
+        CtlAction::Enable => Some(Command::SetHostEnabled { on: true }),
+        CtlAction::Disable => Some(Command::SetHostEnabled { on: false }),
+        CtlAction::Regenerate => Some(Command::RegeneratePairingCode),
+        CtlAction::Shutdown => Some(Command::Shutdown),
+    };
+    let Some(cmd) = cmd else {
+        return match c.next_state().await {
+            Ok(st) => {
+                print_status(&c, &st, show_pairing_code);
+                0
+            }
+            Err(e) => {
+                eprintln!("没拿到状态：{e}");
+                1
+            }
+        };
+    };
+    match c.call(cmd, |_| {}).await {
+        Ok(_) => {
+            println!("完成");
+            0
+        }
+        Err(e) => {
+            eprintln!("没有完成：{e}");
+            1
+        }
+    }
+}
+
+fn print_status(
+    c: &crate::core::host_ipc::Conn,
+    st: &crate::core::host_ipc::HostSnapshot,
+    show_pairing_code: bool,
+) {
+    let h = &st.host;
+    println!(
+        "后台被控进程：版本 {}{}",
+        c.version,
+        if c.blank_identity {
+            "（还没有被控身份）"
+        } else {
+            ""
+        }
+    );
+    println!("本机名称：{}", st.device_name);
+    let phase = match &h.phase {
+        HostPhase::Off => "已关闭".to_string(),
+        HostPhase::Starting(s) => format!("正在开启（{s}）"),
+        HostPhase::Running => "已开启".into(),
+        HostPhase::Stopping => "正在关闭".into(),
+        HostPhase::Failed(m) => format!("出错停止（{m}）"),
+    };
+    println!("允许控制本机：{phase}");
+    if let Some(code) = &h.device_code {
+        println!("设备码：{}", vv_proto::format_code(code));
+    }
+    match (&h.pairing_code, show_pairing_code) {
+        (Some(pc), true) => println!("配对码：{pc}"),
+        (Some(_), false) => println!("配对码：（不显示；加 --show-pairing-code 才显示）"),
+        (None, _) => {}
+    }
+    if h.paused_until.is_some() {
+        println!("新设备配对：暂停中（有人多次输错配对码）");
+    }
+    if h.connected.is_empty() {
+        println!("正在连着本机的设备：没有");
+    } else {
+        println!("正在连着本机的设备：{} 台", h.connected.len());
+        for p in &h.connected {
+            println!(
+                "  {}（{}）",
+                p.name,
+                p.path_label.as_deref().unwrap_or("线路未知")
+            );
+        }
+    }
+    println!("已信任的设备：{} 台", h.trusted.len());
+    if let Some(n) = &h.notice {
+        println!("提示：{n}");
+    }
+    let b = &st.builtin;
+    let server = match &b.phase {
+        ServerPhase::Off if !st.settings.builtin_server.enabled => "没有打开".to_string(),
+        ServerPhase::Off => "打开了但没在运行".into(),
+        ServerPhase::Starting => "正在启动".into(),
+        ServerPhase::Running => format!("在运行（端口 {}，{}）", b.port, b.reach.sentence()),
+        ServerPhase::Failed(m) => format!("没能启动（{m}）"),
+    };
+    println!("把这台电脑当服务器：{server}");
+    println!("别人发到本机的文件放在：{}", st.receive_dir);
+}
+
 /// `vvremote --headless audio-devices`：列出本机的声音设备和认出来的虚拟麦克风设备（只列，不打开）。
 pub fn run_audio_devices() -> i32 {
     let d = crate::core::mic::list_devices();

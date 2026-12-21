@@ -1,9 +1,9 @@
 {
   "schema": 1,
   "latest": {
-    "windows": { "version": "0.4.0", "notes": "新版本提醒、麦克风输入和副屏（后两项还在测试）。" },
-    "macos": { "version": "0.4.0", "notes": "新版本提醒、麦克风输入和副屏（后两项还在测试）。" },
-    "android": { "version": "0.4.0", "notes": "新版本提醒、麦克风输入和把平板当副屏（后两项还在测试）。" }
+    "windows": { "version": "0.5.0", "notes": "安装时可选“完整安装”：锁屏、权限确认框、重启后的登录界面时也能被控制（需要管理员权限）。" },
+    "macos": { "version": "0.5.0", "notes": "这一版主要是 Windows 版的更新，Mac 版没有新功能，可以不急着更新。" },
+    "android": { "version": "0.5.0", "notes": "这一版主要是 Windows 版的更新，安卓版没有新功能，可以不急着更新。" }
   },
   "min_supported": "0.3.0"
 }

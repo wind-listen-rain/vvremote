@@ -180,7 +180,9 @@ pub const ENV_SUNSHINE_INSTALL_DIR: &str = "VV_SUNSHINE_INSTALL_DIR";
 /// 包里的 Sunshine 装到哪个文件夹：`~/Library/Application Support/vvremote`。
 /// 不随数据目录变（测试时换数据目录不用每次再拷一份），路径里也没有中文。
 fn standalone_dir() -> Option<PathBuf> {
-    if let Some(d) = std::env::var_os(ENV_SUNSHINE_INSTALL_DIR).filter(|s| !s.is_empty()) {
+    if let Some(d) =
+        std::env::var_os(ENV_SUNSHINE_INSTALL_DIR).filter(|s| !s.is_empty() && !super::env_locked())
+    {
         return Some(PathBuf::from(d));
     }
     std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Library/Application Support/vvremote"))

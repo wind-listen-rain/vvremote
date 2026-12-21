@@ -518,20 +518,32 @@ impl VvApp {
     fn log_export_result(&mut self, ui: &mut Ui, st: &CoreState) {
         let p = palette(ui);
         match &st.log_export {
-            Some(LogExport::Done { zip, folder }) => {
+            Some(LogExport::Done {
+                zip,
+                folder,
+                service_zip,
+                note: service_note,
+            }) => {
                 card(ui, |ui| {
                     label_heavy(ui, "日志已导出", 15.0);
                     ui.add_space(2.0);
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(format!(
-                                "已导出到 {}，把这个文件发给开发者即可。",
-                                zip.display()
-                            ))
-                            .color(p.text),
-                        )
-                        .wrap(),
-                    );
+                    let text = match service_zip {
+                        Some(s) => format!(
+                            "已导出到 {}，后台服务那边的日志在同一个文件夹里的 {}。把这两个文件都发给开发者即可。",
+                            zip.display(),
+                            s.file_name()
+                                .map(|n| n.to_string_lossy().to_string())
+                                .unwrap_or_default()
+                        ),
+                        None => format!("已导出到 {}，把这个文件发给开发者即可。", zip.display()),
+                    };
+                    ui.add(egui::Label::new(RichText::new(text).color(p.text)).wrap());
+                    if let Some(n) = service_note {
+                        ui.add_space(2.0);
+                        banner(ui, Tone::Warn, |ui| {
+                            ui.add(egui::Label::new(n.as_str()).wrap());
+                        });
+                    }
                     note(
                         ui,
                         "文件里有你的设备码、网络地址和电脑名，只发给你信任的人。",
@@ -624,7 +636,9 @@ impl VvApp {
                         ui.add(egui::Label::new(msg.as_str()).wrap());
                     });
                     ui.add_space(4.0);
-                    if secondary(ui, "重试").clicked() {
+                    // 后台服务方式下连不上后台进程：程序自己会每隔几秒重连，“重试”没有用。
+                    let service_down = st.host_service.as_ref().is_some_and(|h| !h.connected);
+                    if !service_down && secondary(ui, "重试").clicked() {
                         self.act(|c| c.set_host_enabled(true));
                     }
                     if platform::HOST_NEEDS_PRIVACY_SETUP {
@@ -732,10 +746,18 @@ impl VvApp {
                         self.connected_rows(ui, st);
                     }
                     self.trusted_link(ui, st);
+                    if st.host_service.is_some() {
+                        // 后台服务方式：别人发到本机的文件由后台进程收在固定的位置。
+                        if link(ui, "打开别人发到本机的文件 ›").clicked() {
+                            self.act(|c| c.open_host_receive_dir());
+                        }
+                    }
                     if platform::HOST_NEEDS_PRIVACY_SETUP {
                         note(ui, MAC_HOST_NOTE);
                         ui.add_space(2.0);
                         privacy_buttons(ui);
+                    } else if st.host_service.is_some() {
+                        // 后台服务方式：被控由高权限的后台进程负责，下面那句“确认框、锁屏会卡住”的提醒不再适用。
                     } else {
                         note(
                             ui,
@@ -828,7 +850,14 @@ impl VvApp {
                         let id = c.peer_id.clone();
                         self.act(|core| core.revoke(&id));
                     }
-                    self.send_button(ui, st, &c.peer_id, 0.0);
+                    if st.host_service.is_none() {
+                        self.send_button(ui, st, &c.peer_id, 0.0);
+                    } else {
+                        // 后台服务方式：不能从这里给连着本机的设备发文件（见 core::host_ipc）。
+                        ui.add_enabled_ui(false, |ui| secondary(ui, "发送文件"))
+                            .inner
+                            .on_disabled_hover_text(crate::core::host_ipc::REMOTE_NO_SEND);
+                    }
                 },
             );
         }
@@ -1202,13 +1231,27 @@ impl VvApp {
 
 /// “按 Mac 的习惯使用快捷键”的说明。
 /// 设置页的“文件互传”一栏。
-fn file_fields(ui: &mut Ui, draft: &mut Settings) {
+fn file_fields(ui: &mut Ui, st: &CoreState, draft: &mut Settings) {
     let p = palette(ui);
     label_heavy(ui, "文件互传", 16.0);
     ui.add_space(4.0);
     ui.checkbox(&mut draft.allow_receive_files, "允许接收文件");
     note(ui, FILES_NOTE);
     ui.add_space(4.0);
+    if let Some(hs) = &st.host_service {
+        // 后台服务方式：别人连到本机时发来的文件由后台进程收，位置固定，这里改不了。
+        let fixed = hs.receive_dir.as_ref().map_or(
+            "后台服务的数据目录下的 received 文件夹".to_string(),
+            |d| d.display().to_string(),
+        );
+        note(
+            ui,
+            &format!(
+                "别人连到本机时发来的文件由后台服务接收，固定放在：{fixed}。下面的位置只用于你控制别的电脑时、对方发给你的文件。"
+            ),
+        );
+        ui.add_space(4.0);
+    }
     muted(ui, "收到的文件放在");
     let dir = draft.receive_dir_path();
     ui.add(egui::Label::new(RichText::new(dir.display().to_string()).color(p.text)).wrap());
@@ -1669,6 +1712,12 @@ impl VvApp {
                     );
                     ui.add_space(4.0);
                     ui.checkbox(&mut draft.autostart, "开机后自动启动 vv远程");
+                    if st.host_service.is_some() {
+                        note(
+                            ui,
+                            "“允许控制本机”由后台服务负责，开机后不用登录就会运行。这一项只决定登录后要不要自动打开 vv远程 的窗口。",
+                        );
+                    }
                     ui.checkbox(&mut draft.start_minimized, "自动启动时不弹出窗口（最小化）");
                     ui.add_space(4.0);
                     self.update_settings(ui, st, &mut draft);
@@ -1699,7 +1748,7 @@ impl VvApp {
                     }
                 });
                 ui.add_space(10.0);
-                card(ui, |ui| file_fields(ui, &mut draft));
+                card(ui, |ui| file_fields(ui, st, &mut draft));
                 ui.add_space(10.0);
                 if self.scroll_to == Some(SCROLL_TO_MIC) {
                     ui.scroll_to_cursor(Some(Align::TOP));

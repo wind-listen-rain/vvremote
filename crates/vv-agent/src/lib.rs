@@ -69,8 +69,9 @@ pub use rendezvous::{
 };
 pub use stats::{LinkQuality, Snapshot, StatsReport};
 pub use store::{
-    KnownHost, TrustedDevice, default_dir, forget_host, known_hosts, revoke_trusted_device,
-    trusted_devices,
+    HOST_IDENTITY_FILE_MAX, HOST_IDENTITY_FILES, HostIdentity, KnownHost, TrustedDevice,
+    default_dir, forget_host, host_identity_is_blank, import_host_identity, known_hosts,
+    read_host_identity, revoke_trusted_device, trusted_devices, validate_host_identity,
 };
 pub use transfer::{
     Direction, FileTransfer, TransferEvent, TransferId, TransferInfo, TransferPeer,
