@@ -79,10 +79,14 @@ cmd="$1"; shift
 echo "$cmd $*" >> "$d/calls.txt"
 case "$cmd" in
   list)
+    # list-slow 里是还要慢几次（每次 20 秒）；list-exit 里是启动就退出的退出码。
+    n=$(cat "$d/list-slow" 2>/dev/null || echo 0)
+    if [ "$n" -gt 0 ]; then echo $((n-1)) > "$d/list-slow"; exec sleep 20; fi
     [ -f "$d/paired" ] && exit 0
     exit 1 ;;
   pair)
     pin="$3"
+    if [ -f "$d/pair-exit" ]; then exit "$(cat "$d/pair-exit")"; fi
     echo $$ > "$d/pair.pid"
     echo "$pin" > "$d/pair-pin"
     while true; do
@@ -1919,5 +1923,305 @@ async fn extend_survives_sunshine_crash_with_wrapped_restart() {
     assert_eq!(log.lock().unwrap().removed, 1);
     assert!(!sunshine_conf(&h).contains("output_name"));
     ctl.shutdown().await;
+    h.core.shutdown(Duration::from_secs(10)).await;
+}
+
+/// 已经配对过的一对（主控端直接能开始串流）。
+async fn paired_sides(srv: &vv_server::RunningServer) -> (HostSide, CtlSide, String, String) {
+    let (h, _base) = running_host(&srv.url()).await;
+    let st = h.core.state();
+    let code = st.host.device_code.clone().unwrap();
+    let pcode = st.host.pairing_code.clone().unwrap();
+    let c = ctl_side(&srv.url(), &h);
+    (h, c, code, pcode)
+}
+
+/// `Moonlight list` 第一次太慢：自动再试一次，照样连上；一直太慢时说是本机的画面客户端慢，不说“无法运行”。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn slow_moonlight_list_is_retried_once() {
+    let srv = server().await;
+    let (h, mut c, code, pcode) = paired_sides(&srv).await;
+    let mut cfg = c.core.config().clone();
+    cfg.list_timeout = Duration::from_millis(700);
+    c.core = Core::new(tokio::runtime::Handle::current(), cfg);
+    std::fs::write(c.ml("paired"), b"").unwrap();
+    std::fs::write(c.ml("stream-seconds"), b"1").unwrap();
+    std::fs::write(c.ml("list-slow"), b"1").unwrap();
+    c.core.connect(&code, Some(pcode));
+    wait_for(&c.core, 30, "第二次 list 成功后开始串流", |s| {
+        matches!(s.ctl.phase, CtlPhase::Connected { .. })
+    })
+    .await;
+    wait_for(&c.core, 20, "结束", |s| s.ctl.phase == CtlPhase::Idle).await;
+
+    std::fs::write(c.ml("list-slow"), b"9").unwrap();
+    c.core.connect(&code, None);
+    let s = wait_for(&c.core, 30, "两次都太慢", |s| {
+        matches!(s.ctl.phase, CtlPhase::Failed { .. })
+    })
+    .await;
+    let CtlPhase::Failed { message, .. } = s.ctl.phase else {
+        unreachable!()
+    };
+    assert!(message.contains("启动太慢或没有响应"), "{message}");
+    c.core.shutdown(Duration::from_secs(10)).await;
+    h.core.shutdown(Duration::from_secs(10)).await;
+}
+
+/// 本机的 Moonlight 一启动就退出：马上说清是本机的问题，不白等总时限、不怪对方；也不把 PIN 交给对方
+/// （留在对方画面服务里的 PIN 会弄乱下一次配对）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn local_moonlight_exit_is_reported_at_once() {
+    let srv = server().await;
+    let (h, c, code, pcode) = paired_sides(&srv).await;
+    std::fs::write(c.ml("pair-exit"), b"3").unwrap();
+    let mut ev = c.core.subscribe();
+    c.core.connect(&code, Some(pcode));
+    let s = wait_for(&c.core, 12, "失败", |s| {
+        matches!(s.ctl.phase, CtlPhase::Failed { .. })
+    })
+    .await;
+    let CtlPhase::Failed { message, .. } = s.ctl.phase else {
+        unreachable!()
+    };
+    assert!(
+        message.contains("本机的画面客户端") && message.contains("退出码 3"),
+        "{message}"
+    );
+    // 从启动 pair 到报错：远小于 15 秒的总时限。
+    let (mut start, mut end) = (None, None);
+    while let Ok(e) = ev.try_recv() {
+        match e {
+            CoreEvent::Mark(m) if m.key == "pair_start" => start = Some(m.at),
+            CoreEvent::SessionEnded(_) => end = Some(std::time::Instant::now()),
+            _ => {}
+        }
+    }
+    assert!(start.is_some() && end.is_some());
+    assert!(start.unwrap().elapsed() < Duration::from_secs(8));
+    assert!(h.pins().is_empty(), "没有把 PIN 交给对方：{:?}", h.pins());
+    c.core.shutdown(Duration::from_secs(10)).await;
+    h.core.shutdown(Duration::from_secs(10)).await;
+}
+
+/// 正在检查画面配对（`list` 很慢）、同时在测速时点“取消”：马上停下，那个 `list` 进程也结束。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancel_while_checking_moonlight_is_immediate() {
+    let srv = server().await;
+    let (h, mut c, code, pcode) = paired_sides(&srv).await;
+    let mut cfg = c.core.config().clone();
+    cfg.list_timeout = Duration::from_secs(15);
+    c.core = Core::new(tokio::runtime::Handle::current(), cfg);
+    std::fs::write(c.ml("list-slow"), b"9").unwrap();
+    c.core.connect(&code, Some(pcode));
+    wait_file(&c.ml("calls.txt"), 20, |s| s.contains("list ")).await;
+    let t0 = std::time::Instant::now();
+    c.core.disconnect();
+    wait_for(&c.core, 5, "取消后回到空闲", |s| {
+        s.ctl.phase == CtlPhase::Idle
+    })
+    .await;
+    assert!(
+        t0.elapsed() < Duration::from_secs(3),
+        "取消用了 {:?}",
+        t0.elapsed()
+    );
+    c.core.shutdown(Duration::from_secs(10)).await;
+    h.core.shutdown(Duration::from_secs(10)).await;
+}
+
+/// 服务器地址抄错：在设置里改对、保存后自动重新打开“允许控制本机”，不用手动关掉再开。
+/// 有设备正连着时不自动重启。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn saving_a_corrected_server_restarts_the_host() {
+    let srv = server().await;
+    let h = host_side("http://127.0.0.1:9", random_base());
+    h.core.set_host_enabled(true);
+    wait_for(
+        &h.core,
+        20,
+        "连不上错的地址",
+        |s| matches!(&s.host.phase, HostPhase::Starting(m) if m.contains("自动重试")),
+    )
+    .await;
+    let mut s = h.core.settings();
+    s.set_servers(&[srv.url()]);
+    h.core.save_settings(s).unwrap();
+    let st = wait_for(&h.core, 20, "改对后自动运行", |s| {
+        s.host.phase == HostPhase::Running
+    })
+    .await;
+    assert_eq!(h.starts(), 2, "旧的画面服务先停掉，再启动新的");
+    let code = st.host.device_code.clone().unwrap();
+    // 没有实际变化的保存不重启。
+    h.core.save_settings(h.core.settings()).unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(h.core.state().host.phase, HostPhase::Running);
+    assert_eq!(h.starts(), 2);
+
+    // 有设备连着：改名称只保存，不断开它。
+    let ctl_dir = TempDir::new("ctl2");
+    let mut cc = vv_agent::ControllerConfig::new(srv.url());
+    cc.data_dir = ctl_dir.0.clone();
+    cc.listen_ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    cc.local_base = Some(random_base());
+    let (ctl, mut ev) = vv_agent::Controller::start(cc, &code, st.host.pairing_code.as_deref());
+    tokio::time::timeout(Duration::from_secs(20), ev.wait_connected())
+        .await
+        .unwrap()
+        .unwrap();
+    wait_for(&h.core, 10, "看到主控端", |s| {
+        s.host.connected.len() == 1
+    })
+    .await;
+    let mut s = h.core.settings();
+    s.device_name = "新名字".into();
+    h.core.save_settings(s).unwrap();
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let st = h.core.state();
+    assert_eq!(st.host.phase, HostPhase::Running);
+    assert_eq!(st.host.connected.len(), 1, "没有断开它");
+    assert_eq!(h.starts(), 2);
+    ctl.shutdown().await;
+    wait_for(&h.core, 10, "断开", |s| s.host.connected.is_empty()).await;
+
+    // 正在重新打开的途中用户关掉了：听用户的。
+    let mut s = h.core.settings();
+    s.device_name = "又一个名字".into();
+    h.core.save_settings(s).unwrap();
+    h.core.set_host_enabled(false);
+    wait_for(&h.core, 10, "关掉", |s| s.host.phase == HostPhase::Off).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(h.core.state().host.phase, HostPhase::Off, "没有又自己打开");
+
+    // 正在重新打开的途中退出程序：收尾要等旧的画面服务停掉，不留下进程。
+    h.core.set_host_enabled(true);
+    wait_for(&h.core, 20, "又打开", |s| {
+        s.host.phase == HostPhase::Running
+    })
+    .await;
+    let mut s = h.core.settings();
+    s.device_name = "第三个名字".into();
+    h.core.save_settings(s).unwrap();
+    h.core.shutdown(Duration::from_secs(10)).await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let pids = std::fs::read_to_string(h.sunshine_dir().join("fake-starts.txt")).unwrap();
+    for p in pids.lines() {
+        assert!(
+            !alive(p.trim().parse().unwrap()),
+            "假 Sunshine {p} 应已退出"
+        );
+    }
+}
+
+/// 启动时访问密钥不对（或本机时间不准）：不直接停下，说明原因并一直重试，对了之后自己好。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn access_denied_at_start_is_retried() {
+    let start = |bind: SocketAddr, key: &str| {
+        let key = key.to_string();
+        async move {
+            vv_server::start(vv_server::ServerConfig {
+                http_bind: bind,
+                reflect_bind: Some("127.0.0.1:0".parse().unwrap()),
+                secret: rand::random(),
+                access_key: Some(key),
+                ..Default::default()
+            })
+            .await
+        }
+    };
+    let srv = start("127.0.0.1:0".parse().unwrap(), "other")
+        .await
+        .unwrap();
+    let url = srv.url();
+    let addr: SocketAddr = url.trim_start_matches("http://").parse().unwrap();
+    let h = host_side_with(&url, random_base(), |c| {
+        c.host_retry_denied = Duration::from_millis(500)
+    });
+    let mut s = h.core.settings();
+    s.access_key = "right".into();
+    h.core.save_settings(s).unwrap();
+    h.core.set_host_enabled(true);
+    wait_for(&h.core, 20, "说明被拒绝并重试", |s| {
+        matches!(&s.host.phase, HostPhase::Starting(m)
+            if m.contains("访问密钥不对") && m.contains("日期和时间") && m.contains("自动重试"))
+    })
+    .await;
+    srv.shutdown().await;
+    // 换成密钥对的服务器（同一个端口）。
+    let mut srv2 = None;
+    for _ in 0..50 {
+        match start(addr, "right").await {
+            Ok(s) => {
+                srv2 = Some(s);
+                break;
+            }
+            Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+        }
+    }
+    let _srv2 = srv2.expect("同一个端口重新启动");
+    wait_for(&h.core, 20, "自己恢复", |s| {
+        s.host.phase == HostPhase::Running
+    })
+    .await;
+    h.core.shutdown(Duration::from_secs(10)).await;
+}
+
+/// 被控端还在重试连服务器时移除信任：直接改信任列表文件、更新界面并提示，不会被悄悄丢掉。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn revoke_while_waiting_for_the_server_takes_effect() {
+    let h = host_side("http://127.0.0.1:9", random_base());
+    let f = h.dir.0.join("trusted-devices.json");
+    std::fs::write(
+        &f,
+        r#"{"version":1,"devices":[{"peer_id":"aa11","name":"旧平板","paired_at":1},{"peer_id":"bb22","name":"笔记本","paired_at":2}]}"#,
+    )
+    .unwrap();
+    h.core.set_host_enabled(true);
+    let st = wait_for(
+        &h.core,
+        20,
+        "正在重试",
+        |s| matches!(&s.host.phase, HostPhase::Starting(m) if m.contains("自动重试")),
+    )
+    .await;
+    assert_eq!(st.host.trusted.len(), 2);
+    h.core.revoke("aa11");
+    let st = wait_for(&h.core, 5, "移除生效", |s| s.host.trusted.len() == 1).await;
+    assert_eq!(st.host.trusted[0].name, "笔记本");
+    assert_eq!(st.toast.as_deref(), Some("已移除「旧平板」"));
+    let text = std::fs::read_to_string(&f).unwrap();
+    assert!(!text.contains("aa11") && text.contains("bb22"), "{text}");
+    h.core.shutdown(Duration::from_secs(10)).await;
+}
+
+/// 画面服务准备好之前（已经连上服务器）移除信任：同样生效。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn revoke_before_the_picture_service_is_ready_takes_effect() {
+    let srv = server().await;
+    let h = host_side(&srv.url(), random_base());
+    std::fs::create_dir_all(h.sunshine_dir()).unwrap();
+    std::fs::write(h.sunshine_dir().join("listen-delay"), b"4").unwrap();
+    let f = h.dir.0.join("trusted-devices.json");
+    std::fs::write(
+        &f,
+        r#"{"version":1,"devices":[{"peer_id":"aa11","name":"旧平板","paired_at":1}]}"#,
+    )
+    .unwrap();
+    h.core.set_host_enabled(true);
+    wait_for(
+        &h.core,
+        20,
+        "等画面服务",
+        |s| matches!(&s.host.phase, HostPhase::Starting(m) if m.contains("正在启动画面服务，")),
+    )
+    .await;
+    h.core.revoke("aa11");
+    wait_for(&h.core, 3, "移除生效", |s| s.host.trusted.is_empty()).await;
+    assert!(!std::fs::read_to_string(&f).unwrap().contains("aa11"));
+    wait_for(&h.core, 20, "照常运行", |s| {
+        s.host.phase == HostPhase::Running
+    })
+    .await;
     h.core.shutdown(Duration::from_secs(10)).await;
 }

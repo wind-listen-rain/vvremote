@@ -85,6 +85,12 @@ const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 /// 状态快照最多多久发一次。
 const STATE_INTERVAL: Duration = Duration::from_millis(100);
 
+/// 没有界面连着时产生的一次性提示，最多留多久。
+const TOAST_KEEP: Duration = Duration::from_secs(600);
+
+/// 完整安装后第一次运行：原来在界面进程里的内置服务器改由后台服务运行，访问密钥是新的。
+pub const SERVER_MOVED: &str = "这台电脑当服务器的工作已经交给后台服务。访问密钥换了新的，以前发出去的连接码不能用了：请点右上角的“添加设备”，给其它设备重新发一次连接码。";
+
 /// 通道上传来的文字参数最长多少（对外地址、身份标识等）。
 const ARG_TEXT_MAX: usize = 4096;
 
@@ -1031,11 +1037,19 @@ pub async fn serve(core: Core, addr: &IpcAddr, sec: &IpcSecurity) -> Result<IpcS
         let shared = shared.clone();
         tasks.push(tokio::spawn(async move {
             let mut tick = tokio::time::interval(STATE_INTERVAL);
+            // 没有界面连着时的最后一条提示和它产生的时间：等有界面连上来再给它。
+            let mut kept: Option<(String, std::time::Instant)> = None;
             loop {
                 tick.tick().await;
-                if let Some(t) = shared.core.state().toast {
-                    shared.core.clear_toast();
-                    let _ = shared.toasts.send(t);
+                if let Some(t) = shared.core.take_toast() {
+                    kept = Some((t, std::time::Instant::now()));
+                }
+                if kept.is_some() && shared.toasts.receiver_count() > 0 {
+                    let (t, at) = kept.take().expect("上面检查过");
+                    // 太旧的不再说（例如很久以前的“正在接收…”）。
+                    if at.elapsed() < TOAST_KEEP {
+                        let _ = shared.toasts.send(t);
+                    }
                 }
             }
         }));
@@ -1665,6 +1679,10 @@ fn backup_local_identity(dir: &Path) {
 
 /// 第一次连上一个空白身份的后台进程：把界面自己的被控身份（有的话）交过去；后台进程还没有服务器而界面有时，
 /// 把界面的设置推过去（后台只采用被控相关的字段）；交过身份、界面原来开着“允许控制本机”时请后台打开。
+///
+/// 界面原来开着“把这台电脑当服务器”时，不能把 `http://127.0.0.1:端口` 交过去了事（界面进程不再运行那台服务器，
+/// 后台会一直去连一个没人听的地址），而是请后台自己打开内置服务器。后台用自己的端口和新生成的访问密钥
+/// （密钥不经通道传），所以要提示用户重新发连接码。
 async fn migrate(
     weak: &Weak<Inner>,
     c: &mut Conn,
@@ -1707,11 +1725,18 @@ async fn migrate(
     }
     let svc_has_server =
         !first.settings.server.trim().is_empty() || first.settings.builtin_server.enabled;
+    let move_builtin = !svc_has_server && local.builtin_server.enabled;
     if !svc_has_server && !local.servers().is_empty() {
+        let mut push = local.clone();
+        if move_builtin {
+            push.set_servers(&[]);
+            push.access_key.clear();
+            push.server_name.clear();
+        }
         match c
             .call(
                 Command::PushSettings {
-                    settings: Box::new(local.clone()),
+                    settings: Box::new(push),
                 },
                 &mut keep,
             )
@@ -1719,6 +1744,37 @@ async fn migrate(
         {
             Ok(_) => tracing::info!("[通道] 后台服务还没有服务器设置，已把本机的设置交过去"),
             Err(e) => tracing::warn!("[通道] 没能把设置交给后台服务：{e}"),
+        }
+    }
+    if move_builtin {
+        let r = c
+            .call(Command::SetBuiltinServer { on: true }, &mut keep)
+            .await;
+        let public = local.builtin_server.public_address.trim().to_string();
+        if r.is_ok()
+            && !public.is_empty()
+            && let Err(e) = c
+                .call(Command::SetPublicAddress { address: public }, &mut keep)
+                .await
+        {
+            tracing::warn!("[通道] 没能把对外地址交给后台服务：{e}");
+        }
+        let text = match r {
+            Ok(_) => {
+                tracing::info!(
+                    "[通道] 本机原来当着服务器，已改由后台服务当服务器（访问密钥是新的）"
+                );
+                SERVER_MOVED.to_string()
+            }
+            Err(e) => {
+                tracing::warn!("[通道] 没能请后台服务打开内置服务器：{e}");
+                format!(
+                    "没能在后台服务里打开“把这台电脑当服务器”（{e}）。请到“设置 → 服务器”里重新打开一次。"
+                )
+            }
+        };
+        if let Some(inner) = weak.upgrade() {
+            inner.update(|s| s.toast = Some(text));
         }
     }
     if imported

@@ -2,6 +2,7 @@
 //! 把 Moonlight 配对 PIN 从隧道转交给 Sunshine 的标准输入；关闭时依次停掉两者。
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot};
@@ -13,7 +14,7 @@ use vv_proto::session::{extend_state, keymap_reason};
 
 use super::app::MarkRole;
 use super::app::{CoreConfig, HostCmd, Inner};
-use super::errors::{friendly, retryable};
+use super::errors::{friendly, retry_wait, retryable, server_lost};
 use super::extend::{self, DisplayBackend, ScreenGuard, ScreenHooks};
 use super::input_guard::{self, Blocked, Debouncer};
 use super::keymap;
@@ -490,34 +491,84 @@ fn step(inner: &Inner, text: &str) {
 /// 还没有选服务器时“允许控制本机”停在这句话上；选好服务器后自动重新打开（见 `Core::resume_host_if_waiting`）。
 pub const NO_SERVER: &str = "还没有选服务器。请在“设置”里粘贴别人的连接码，或手动填写服务器地址；选好后会自动重新打开“允许控制本机”。";
 
+/// 出错停止，过一会儿重试可能会好（例如显卡驱动还没准备好、端口暂时被占）。
+/// 后台被控进程会自动重试（见 `core::watchdog`）；图形界面照旧等用户点“重试”。
 fn fail(inner: &Inner, msg: String) {
+    fail_with(inner, msg, true);
+}
+
+/// 出错停止，而且不改设置、不装东西、不给权限的话，重试也没有用。
+fn fail_for_good(inner: &Inner, msg: String) {
+    fail_with(inner, msg, false);
+}
+
+/// 画面服务放弃了：按它给的原因决定值不值得重试（没有录屏权限、文件夹不可写不值得）。
+fn fail_sunshine(inner: &Inner, sup: &SupervisorHandle, msg: String) {
+    fail_with(inner, msg, !sup.last_failure_is_permanent());
+}
+
+fn fail_with(inner: &Inner, msg: String, worth_retrying: bool) {
     inner.progress(format!("[本机] 出错：{msg}"));
+    // 先记下值不值得重试，再改阶段：看护看到 `Failed` 时，这个标记一定已经是这一次的。
+    inner
+        .host_retry_worthwhile
+        .store(worth_retrying, Ordering::SeqCst);
     inner.update(|s| {
         s.host.phase = HostPhase::Failed(msg);
         s.host.device_code = None;
         s.host.pairing_code = None;
         s.host.connected.clear();
         s.host.paused_until = None;
+        s.host.server_notice = None;
     });
 }
 
-/// 等待期间只处理“停止”。返回 `true` 表示收到停止（已回复）。
-async fn wait_or_stop(rx: &mut mpsc::UnboundedReceiver<HostCmd>, d: Duration) -> bool {
+/// 等待期间只处理“停止”和“移除信任”。等够了返回 `None`；收到停止时返回要回复的那个（调用方收完尾、
+/// 状态改成“已关闭”之后再回复：等着重新打开的那一方一收到回复就会启动新的一份，回早了两份会撞在一起）。
+async fn wait_or_stop(
+    inner: &Inner,
+    rx: &mut mpsc::UnboundedReceiver<HostCmd>,
+    d: Duration,
+) -> Option<Option<oneshot::Sender<()>>> {
     let sleep = tokio::time::sleep(d);
     tokio::pin!(sleep);
     loop {
         tokio::select! {
-            _ = &mut sleep => return false,
+            _ = &mut sleep => return None,
             c = rx.recv() => match c {
-                None => return true,
-                Some(HostCmd::Stop(tx)) => {
-                    let _ = tx.send(());
-                    return true;
-                }
+                None => return Some(None),
+                Some(HostCmd::Stop(tx)) => return Some(Some(tx)),
+                // 被控端还没连上服务器：直接改信任列表文件，启动后读到的就是改过的。
+                Some(HostCmd::Revoke(peer)) => revoke_in_file(inner, &peer),
                 Some(_) => {}
             },
         }
     }
+}
+
+/// 被控端没在运行（或还没启动好）时移除信任：直接改信任列表文件，更新界面并提示。
+pub(crate) fn revoke_in_file(inner: &Inner, peer_id: &str) {
+    let r = vv_agent::revoke_trusted_device(&inner.cfg.data_dir, peer_id);
+    let trusted = inner.load_trusted();
+    inner.update(|s| {
+        match r {
+            Ok(Some(d)) => s.toast = Some(format!("已移除「{}」", d.name)),
+            Ok(None) => {}
+            Err(e) => s.toast = Some(friendly(&e)),
+        }
+        s.host.trusted = trusted;
+    });
+}
+
+/// 被控端在运行时移除信任（正在连着的会被断开），更新界面并提示。
+fn revoke_live(inner: &Inner, host: &Host, peer_id: &str) {
+    match host.revoke(peer_id) {
+        Ok(Some(d)) => inner.update(|s| s.toast = Some(format!("已移除「{}」", d.name))),
+        Ok(None) => {}
+        Err(e) => inner.update(|s| s.toast = Some(friendly(&e))),
+    }
+    let t = trusted_of(host);
+    inner.update(|s| s.host.trusted = t);
 }
 
 fn set_off(inner: &Inner) {
@@ -552,7 +603,7 @@ pub(crate) async fn run(inner: Arc<Inner>, mut rx: mpsc::UnboundedReceiver<HostC
     });
     let servers = settings.servers();
     let Some(server) = servers.first().cloned() else {
-        return fail(&inner, NO_SERVER.into());
+        return fail_for_good(&inner, NO_SERVER.into());
     };
 
     // 1. 找到 Sunshine。
@@ -563,11 +614,11 @@ pub(crate) async fn run(inner: Arc<Inner>, mut rx: mpsc::UnboundedReceiver<HostC
             inner.env_overrides_allowed(),
         ) {
             Ok(p) => p,
-            Err(msg) => return fail(&inner, msg),
+            Err(msg) => return fail_for_good(&inner, msg),
         },
     };
     if let Err(msg) = platform::check_sunshine_folder(&program) {
-        return fail(&inner, msg);
+        return fail_for_good(&inner, msg);
     }
     let sdir = inner.cfg.data_dir.join("sunshine");
     platform::kill_stale_sunshine(&sdir.join("sunshine.pid"));
@@ -717,19 +768,28 @@ pub(crate) async fn run(inner: Arc<Inner>, mut rx: mpsc::UnboundedReceiver<HostC
         match Host::start(cfg.clone()).await {
             Ok(x) => break x,
             Err(e) if retryable(&e) => {
-                let secs = inner.cfg.host_retry.as_secs().max(1);
+                let wait = retry_wait(&e, inner.cfg.host_retry, inner.cfg.host_retry_denied);
+                let secs = wait.as_secs().max(1);
                 let msg = format!("{} {secs} 秒后自动重试…", friendly(&e));
                 inner.update(|s| s.host.phase = HostPhase::Starting(msg.clone()));
                 inner.progress(format!("[本机] {msg}"));
-                if wait_or_stop(&mut rx, inner.cfg.host_retry).await {
+                if let Some(reply) = wait_or_stop(&inner, &mut rx, wait).await {
                     sup.stop().await;
-                    return set_off(&inner);
+                    set_off(&inner);
+                    if let Some(tx) = reply {
+                        let _ = tx.send(());
+                    }
+                    return;
                 }
                 let st = sup.status().borrow().clone();
                 if let SunshineStatus::Failed(m) = st {
                     sup.stop().await;
-                    return fail(&inner, m);
+                    return fail_sunshine(&inner, &sup, m);
                 }
+            }
+            Err(e @ vv_agent::Error::InvalidConfig(_)) => {
+                sup.stop().await;
+                return fail_for_good(&inner, friendly(&e));
             }
             Err(e) => {
                 sup.stop().await;
@@ -800,7 +860,7 @@ pub(crate) async fn run(inner: Arc<Inner>, mut rx: mpsc::UnboundedReceiver<HostC
                 }
                 host.shutdown_with(BYE_FAILED).await;
                 sup.stop().await;
-                return fail(&inner, m);
+                return fail_sunshine(&inner, &sup, m);
             }
             SunshineStatus::Restarting { .. }
                 if using_mem.is_some() && sup.last_exit_suspects_encoder() =>
@@ -842,6 +902,7 @@ pub(crate) async fn run(inner: Arc<Inner>, mut rx: mpsc::UnboundedReceiver<HostC
                     }
                     return;
                 }
+                Some(HostCmd::Revoke(peer)) => revoke_live(&inner, &host, &peer),
                 // 设备码和配对码还没显示出来，其它指令此时没有意义。
                 Some(_) => {}
             },
@@ -1039,7 +1100,7 @@ pub(crate) async fn run(inner: Arc<Inner>, mut rx: mpsc::UnboundedReceiver<HostC
                         }
                         host.shutdown_with(BYE_FAILED).await;
                         sup.stop().await;
-                        return fail(&inner, msg);
+                        return fail_sunshine(&inner, &sup, msg);
                     }
                     SunshineStatus::Stopped => {}
                 }
@@ -1219,7 +1280,7 @@ pub(crate) async fn run(inner: Arc<Inner>, mut rx: mpsc::UnboundedReceiver<HostC
                     SunshineStatus::Failed(msg) => {
                         host.shutdown_with(BYE_FAILED).await;
                         sup.stop().await;
-                        return fail(&inner, msg);
+                        return fail_sunshine(&inner, &sup, msg);
                     }
                     _ => host.set_accepting(false),
                 }
@@ -1259,7 +1320,7 @@ pub(crate) async fn run(inner: Arc<Inner>, mut rx: mpsc::UnboundedReceiver<HostC
                     SunshineStatus::Failed(msg) => {
                         host.shutdown_with(BYE_FAILED).await;
                         sup.stop().await;
-                        return fail(&inner, msg);
+                        return fail_sunshine(&inner, &sup, msg);
                     }
                     SunshineStatus::Restarting { .. } if pending_stop.is_none() => {
                         host.set_accepting(false);
@@ -1305,7 +1366,7 @@ pub(crate) async fn run(inner: Arc<Inner>, mut rx: mpsc::UnboundedReceiver<HostC
                     SunshineStatus::Failed(msg) => {
                         host.shutdown_with(BYE_FAILED).await;
                         sup.stop().await;
-                        return fail(&inner, msg);
+                        return fail_sunshine(&inner, &sup, msg);
                     }
                     _ => host.set_accepting(false),
                 }
@@ -1362,15 +1423,7 @@ pub(crate) async fn run(inner: Arc<Inner>, mut rx: mpsc::UnboundedReceiver<HostC
                     refresh_mic_status(&inner).await;
                     host.mic_changed();
                 }
-                Some(HostCmd::Revoke(peer)) => {
-                    match host.revoke(&peer) {
-                        Ok(Some(d)) => inner.update(|s| s.toast = Some(format!("已移除「{}」", d.name))),
-                        Ok(None) => {}
-                        Err(e) => inner.update(|s| s.toast = Some(friendly(&e))),
-                    }
-                    let t = trusted_of(&host);
-                    inner.update(|s| s.host.trusted = t);
-                }
+                Some(HostCmd::Revoke(peer)) => revoke_live(&inner, &host, &peer),
             },
         }
     }
@@ -1671,13 +1724,16 @@ fn on_event(inner: &Inner, host: &Host, e: HostEvent) {
             if required {
                 inner.progress(format!("[本机] {msg}"));
             }
-            inner.update(|s| {
-                if required && s.host.notice.is_none() {
-                    s.host.notice = Some(msg.to_string());
-                } else if !required && s.host.notice.as_deref() == Some(msg) {
-                    s.host.notice = None;
-                }
+            inner.update(|s| s.host.server_notice = required.then(|| msg.to_string()));
+        }
+        // 与上面那条互斥，切换时连接库先发前一个的解除，所以共用一个位置不会互相覆盖。
+        HostEvent::ServerContact { lost, error } => {
+            let msg = lost.then(|| server_lost(error.as_ref()));
+            inner.progress(match &msg {
+                Some(m) => format!("[本机] {m}"),
+                None => "[本机] 又联系上服务器了".into(),
             });
+            inner.update(|s| s.host.server_notice = msg);
         }
         HostEvent::Warning(w) => tracing::warn!("连接库：{w}"),
         _ => {}

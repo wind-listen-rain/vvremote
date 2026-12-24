@@ -53,6 +53,9 @@ public final class UpdateCheck {
     /** 调试版：由启动参数指定的清单地址（可以是 http，例如模拟器里访问电脑的 http://10.0.2.2:端口/…）。发布版永远是 null。 */
     private static volatile List<String> debugSources;
 
+    /** 本次运行里用户点“关闭”收起的版本（同一版本本次运行不再显示卡片）；用户主动检查到新版本时清掉。 */
+    private static volatile String closedVersion;
+
     private UpdateCheck() {}
 
     // ------------------------------------------------------------ 地址与限制
@@ -380,6 +383,24 @@ public final class UpdateCheck {
         AppLog.i("[更新] 用户选了版本 " + version + " 不再提醒");
     }
 
+    /** 主界面的卡片点了“关闭”：这个版本本次运行不再显示（不存盘）。 */
+    public static void closeForNow(String version) {
+        closedVersion = version;
+        AppLog.i("[更新] 用户关闭了版本 " + version + " 的提示（本次运行不再显示）");
+    }
+
+    /** 这个版本的卡片本次运行里是不是被关掉了。 */
+    public static boolean isClosedForNow(String version) {
+        return version != null && version.equals(closedVersion);
+    }
+
+    /** 检查出了结果：是用户主动查的、又有新版本，就让关掉过的卡片重新出现。 */
+    static void onChecked(boolean manual, Result r) {
+        if (manual && r.available()) {
+            closedVersion = null;
+        }
+    }
+
     /** 按上次取到的清单判断（不联网）；从没取到过时返回 null。 */
     public static Result cached(Context c, String current) {
         String m = prefs(c).getString(KEY_MANIFEST, null);
@@ -413,6 +434,7 @@ public final class UpdateCheck {
             prefs(c).edit().putString(KEY_IGNORED, "").apply();
             AppLog.i("[更新] 用户主动检查到版本 " + r.version + "，取消对它的“不再提醒”");
         }
+        onChecked(manual, r);
         AppLog.i("[更新] 检查完成（" + f.source + "）：当前 " + current + "，结果 " + r.kind
                 + (r.version != null ? " " + r.version : ""));
         return r;

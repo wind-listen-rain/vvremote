@@ -21,10 +21,18 @@ pub fn card<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
         .inner
 }
 
+/// 左右两块：先排右边（按钮、开关），左边用剩下的宽度，放不下就换行。
+///
+/// 不能用 `Sides` 默认的方式：它先排左边，左边占满整行时会把右边（和之后所有内容）挤到卡片外面。
+/// 注意右边的闭包先执行。
+fn sides() -> egui::containers::Sides {
+    egui::containers::Sides::new().shrink_left().wrap()
+}
+
 /// 卡片标题行：左边标题和说明，右边放 `right` 的内容。
 pub fn card_header(ui: &mut Ui, title: &str, subtitle: Option<&str>, right: impl FnOnce(&mut Ui)) {
     let p = palette(ui);
-    egui::containers::Sides::new().show(
+    sides().show(
         ui,
         |ui| {
             ui.vertical(|ui| {
@@ -41,7 +49,7 @@ pub fn card_header(ui: &mut Ui, title: &str, subtitle: Option<&str>, right: impl
 
 /// 一行：左边内容，右边按钮（垂直居中）。
 pub fn row<L, R>(ui: &mut Ui, left: impl FnOnce(&mut Ui) -> L, right: impl FnOnce(&mut Ui) -> R) {
-    egui::containers::Sides::new().show(ui, left, right);
+    sides().show(ui, left, right);
 }
 
 /// iOS 风格的开关。

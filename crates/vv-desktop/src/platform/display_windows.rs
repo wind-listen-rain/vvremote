@@ -17,6 +17,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use vv_agent::ExtendMode;
+use windows_sys::Win32::Storage::FileSystem::{SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT};
 
 use crate::core::extend::{
     Availability, CreateError, DisplayBackend, VDD_HELP, VirtualScreen, pick_mode, windows_conf,
@@ -223,6 +224,9 @@ fn pipe_command(cmd: &str, wait: Duration) -> Result<String, Option<String>> {
     let name = wide(vdd::PIPE_NAME);
     let invalid = usize::MAX as Handle;
     let mut tries = 0;
+    // 完整安装时本进程是 SYSTEM，而没装驱动的电脑上谁都可以先建一个同名管道等着：只许对方识别我们是谁，
+    // 不许冒用我们的身份（不写这两项时系统默认允许冒用）。驱动只读命令，用不着冒用。
+    let flags = SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION;
     let h = loop {
         // SAFETY: 名字以 0 结尾；其余参数是常量或空指针。
         let h = unsafe {
@@ -232,7 +236,7 @@ fn pipe_command(cmd: &str, wait: Duration) -> Result<String, Option<String>> {
                 0,
                 std::ptr::null_mut(),
                 OPEN_EXISTING,
-                0,
+                flags,
                 std::ptr::null_mut(),
             )
         };

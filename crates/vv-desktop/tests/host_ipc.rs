@@ -9,11 +9,13 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use vv_desktop::core::builtin_server;
 use vv_desktop::core::child::direct_spawner;
 use vv_desktop::core::host_ipc::{self, Command, Conn, IpcAddr, IpcSecurity, IpcService};
 use vv_desktop::core::settings::{Settings, SettingsStore};
-use vv_desktop::core::state::{CoreState, HostPhase};
+use vv_desktop::core::state::{CoreState, HostPhase, ServerPhase};
 use vv_desktop::core::sunshine::{self, SupervisorOptions};
+use vv_desktop::core::watchdog::WatchdogOptions;
 use vv_desktop::core::{Core, CoreConfig, HostBackend};
 
 struct TempDir(PathBuf);
@@ -50,6 +52,14 @@ fi
 echo "$$" >> "$dir/fake-starts.txt"
 log="$dir/sunshine.log"
 echo "[t]: Info: fake sunshine started: $*" >> "$log"
+if [ -f "$dir/crash-count" ]; then
+  n=$(cat "$dir/crash-count")
+  if [ "$n" -gt 0 ]; then
+    echo $((n-1)) > "$dir/crash-count"
+    echo "[t]: Fatal: fake crash" >> "$log"
+    exit 3
+  fi
+fi
 echo "[t]: Info: // Testing for available encoders, this may generate errors. You can safely ignore those errors. //" >> "$log"
 echo "[t]: Info: Trying encoder [software]" >> "$log"
 echo "[t]: Info: Found H.264 encoder: libx264 [software]" >> "$log"
@@ -711,4 +721,328 @@ fn zip_text(p: &Path) -> String {
         out.push_str(&s);
     }
     out
+}
+
+/// 一组空闲的端口（与 builtin_server.rs 的做法相同，换一段范围）。
+fn free_ports() -> builtin_server::Ports {
+    let start = 48_200 + (rand::random::<u16>() % 200) * 20;
+    builtin_server::find_free_ports(&builtin_server::Ports {
+        http: start + builtin_server::RELAY_PORT_COUNT,
+        relay: start..=start + builtin_server::RELAY_PORT_COUNT - 1,
+    })
+    .expect("找不到空闲端口")
+}
+
+/// 标准安装时开着“把这台电脑当服务器”，换成完整安装：后台自己打开内置服务器（新的密钥），被控端连它；
+/// 不会去连界面里那个已经没人听的 127.0.0.1；提示用户重新发连接码；对外地址和设备码沿用。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn builtin_server_moves_to_the_service() {
+    let ui_dir = TempDir::new("u");
+    // 1. 原来的标准安装：界面进程里跑着内置服务器和被控端。
+    let base = random_base();
+    let old = Core::new(tokio::runtime::Handle::current(), host_cfg(&ui_dir.0, base));
+    let p = free_ports();
+    let mut s = old.settings();
+    s.builtin_server.port = p.http;
+    s.builtin_server.relay_start = *p.relay.start();
+    s.device_name = "家里的电脑".into();
+    old.save_settings(s).unwrap();
+    old.set_builtin_server(true).unwrap();
+    old.set_public_address("home.example.com").unwrap();
+    old.set_host_enabled(true);
+    let st = wait_for(&old, 25, "原来的被控端运行", |s| {
+        s.host.phase == HostPhase::Running
+    })
+    .await;
+    let old_key = st.settings.access_key.clone();
+    assert!(!old_key.is_empty());
+    old.shutdown(Duration::from_secs(10)).await;
+    drop(old);
+
+    // 2. 完整安装：后台是空白的，用自己的端口（和原来的不一样）。
+    let svc_dir = TempDir::new("s");
+    let q = free_ports();
+    let mut s = Settings::default();
+    s.builtin_server.port = q.http;
+    s.builtin_server.relay_start = *q.relay.start();
+    SettingsStore::new(&svc_dir.0).save(&s).unwrap();
+    let addr = IpcAddr::parse(&svc_dir.0.join("h.sock").display().to_string());
+    let svc = Service::start(&svc_dir.0, base, &addr).await;
+    let ui = ui_core(&ui_dir.0, &addr);
+    let st = wait_for(&ui, 30, "后台当服务器、被控端运行", |s| {
+        s.host.phase == HostPhase::Running && s.builtin.phase == ServerPhase::Running
+    })
+    .await;
+    assert_eq!(st.toast.as_deref(), Some(host_ipc::SERVER_MOVED));
+    let ss = svc.core.settings();
+    assert!(ss.builtin_server.enabled);
+    assert_eq!(ss.builtin_server.public_address, "home.example.com");
+    assert_eq!(ss.servers(), vec![builtin_server::local_url(q.http)]);
+    assert_ne!(ss.access_key, old_key, "旧密钥不经通道传，后台用新生成的");
+    assert_eq!(ss.device_name, "家里的电脑", "别的设置照样交过去了");
+    // 界面照抄了后台的，主控也用后台那台服务器。
+    let us = wait_for(&ui, 5, "界面照抄", |s| {
+        s.settings.access_key == ss.access_key
+    })
+    .await
+    .settings;
+    assert!(us.builtin_server.enabled);
+    assert_eq!(us.servers(), ss.servers());
+    ui.shutdown(Duration::from_secs(5)).await;
+    svc.stop().await;
+}
+
+/// 后台被控进程的看护：画面服务连续崩溃、放弃之后，过一会儿自动再试并恢复；没有选服务器这类重试也没用的不试；
+/// 用户关掉后不试。内置服务器端口被占时同样自动再试。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn watchdog_recovers_the_background_host() {
+    let srv = server().await;
+    let dir = TempDir::new("w");
+    save_settings(&dir.0, &srv.url(), "无人值守");
+    let sdir = dir.0.join("sunshine");
+    std::fs::create_dir_all(&sdir).unwrap();
+    // 看管策略是启动 1 次、重启 2 次：崩 5 次要两轮才用完，第二轮的最后一次成功。
+    std::fs::write(sdir.join("crash-count"), b"5").unwrap();
+    let addr = IpcAddr::parse(&dir.0.join("h.sock").display().to_string());
+    let svc = Service::start(&dir.0, random_base(), &addr).await;
+    let opts = WatchdogOptions {
+        backoff: vec![Duration::from_millis(700), Duration::from_millis(400)],
+        stable_after: Duration::from_secs(60),
+        poll: Duration::from_millis(50),
+    };
+    let dog = svc
+        .core
+        .start_service_watchdog(opts.clone())
+        .expect("后台进程有看护");
+    svc.core.set_host_enabled(true);
+    let st = wait_for(
+        &svc.core,
+        20,
+        "放弃，并说明会自动重试",
+        |s| matches!(&s.host.phase, HostPhase::Failed(m) if m.contains("自动重试")),
+    )
+    .await;
+    assert!(matches!(&st.host.phase, HostPhase::Failed(m) if m.contains("反复退出")));
+    wait_for(&svc.core, 25, "没有人点重试，自己恢复了", |s| {
+        s.host.phase == HostPhase::Running
+    })
+    .await;
+    // 第一轮 3 次全崩，第二轮崩 2 次、第 3 次成功。
+    assert_eq!(sunshine_pids(&dir.0).len(), 6);
+
+    // 清空服务器：停在“还没有选服务器”，不反复重试。
+    let mut s = svc.core.settings();
+    s.set_servers(&[]);
+    svc.core.save_settings(s).unwrap();
+    let st = wait_for(
+        &svc.core,
+        15,
+        "没有服务器",
+        |s| matches!(&s.host.phase, HostPhase::Failed(m) if m.contains("还没有选服务器")),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(svc.core.state().host.phase, st.host.phase, "没有再试");
+
+    // 内置服务器：端口先被占着，放开后自动启动。
+    let p = free_ports();
+    let hold = std::net::TcpListener::bind(("0.0.0.0", p.http)).unwrap();
+    let mut s = svc.core.settings();
+    s.builtin_server.port = p.http;
+    s.builtin_server.relay_start = *p.relay.start();
+    svc.core.save_settings(s).unwrap();
+    let c = svc.core.clone();
+    tokio::task::spawn_blocking(move || c.set_builtin_server(true))
+        .await
+        .unwrap()
+        .unwrap();
+    wait_for(
+        &svc.core,
+        10,
+        "端口被占",
+        |s| matches!(&s.builtin.phase, ServerPhase::Failed(m) if m.contains("自动重试")),
+    )
+    .await;
+    drop(hold);
+    wait_for(
+        &svc.core,
+        15,
+        "内置服务器自己起来，被控端随后连上",
+        |s| s.builtin.phase == ServerPhase::Running && s.host.phase == HostPhase::Running,
+    )
+    .await;
+
+    // 用户关掉了：出错停着的也不再试。
+    svc.core.set_host_enabled(false);
+    wait_for(&svc.core, 15, "关掉", |s| s.host.phase == HostPhase::Off).await;
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(svc.core.state().host.phase, HostPhase::Off);
+    dog.abort();
+    // 图形界面、无界面模式的进程没有看护。
+    let other = TempDir::new("n");
+    let plain = Core::new(
+        tokio::runtime::Handle::current(),
+        CoreConfig::new(other.0.clone()),
+    );
+    assert!(plain.start_service_watchdog(opts).is_none());
+    svc.stop().await;
+}
+
+/// 没有界面连着时后台产生的一次性提示：留着，等界面连上来再给（只留最后一条，给过就不再给）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn toast_waits_until_a_ui_connects() {
+    let svc_dir = TempDir::new("s");
+    let addr = IpcAddr::parse(&svc_dir.0.join("h.sock").display().to_string());
+    let svc = Service::start(&svc_dir.0, random_base(), &addr).await;
+    svc.core.toast("第一条");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    svc.core.toast("已收到「平板」发来的「报告.pdf」");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let ui_dir = TempDir::new("u");
+    let ui = ui_core(&ui_dir.0, &addr);
+    let st = wait_for(&ui, 10, "界面收到留着的提示", |s| {
+        s.toast.is_some()
+    })
+    .await;
+    assert_eq!(
+        st.toast.as_deref(),
+        Some("已收到「平板」发来的「报告.pdf」")
+    );
+    ui.clear_toast();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(ui.state().toast, None, "只给一次");
+    ui.shutdown(Duration::from_secs(5)).await;
+    svc.stop().await;
+}
+
+/// “添加设备”页每一帧都要连接码：后台卡住不回答时也不能挡住界面，也不能每帧发一条命令。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn join_code_page_never_waits_for_the_service() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let dir = TempDir::new("j");
+    let addr = IpcAddr::parse(&dir.0.join("h.sock").display().to_string());
+    // 假的后台：握手、发一条状态，之后数 join_code 命令的条数；`answer` 打开之前不回答。
+    let asked = std::sync::Arc::new(AtomicUsize::new(0));
+    let answer = std::sync::Arc::new(tokio::sync::Notify::new());
+    let mut l = host_ipc::IpcListener::bind(&addr, &IpcSecurity::default())
+        .await
+        .unwrap();
+    let fake = tokio::spawn({
+        let (asked, answer) = (asked.clone(), answer.clone());
+        async move {
+            let s = l.accept().await.unwrap();
+            let (r, mut w) = tokio::io::split(s);
+            let mut r = BufReader::new(r).lines();
+            w.write_all(
+                b"{\"type\":\"hello\",\"protocol\":1,\"version\":\"t\",\"blank_identity\":false}\n",
+            )
+            .await
+            .unwrap();
+            w.write_all(&host_ipc::encode(&host_ipc::ServerMsg::State {
+                state: Box::default(),
+            }))
+            .await
+            .unwrap();
+            while let Ok(Some(line)) = r.next_line().await {
+                if !line.contains("join_code") {
+                    continue;
+                }
+                asked.fetch_add(1, Ordering::SeqCst);
+                let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+                answer.notified().await;
+                let id = v["id"].as_u64().unwrap();
+                w.write_all(
+                    format!(
+                        "{{\"type\":\"reply\",\"id\":{id},\"ok\":true,\"value\":\"VV1TEST\"}}\n"
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            }
+        }
+    });
+    let ui_dir = TempDir::new("u");
+    let ui = ui_core(&ui_dir.0, &addr);
+    wait_for(&ui, 10, "连上", connected).await;
+    let t0 = std::time::Instant::now();
+    for _ in 0..300 {
+        assert_eq!(ui.join_code_view(), None, "还没取到");
+    }
+    assert!(
+        t0.elapsed() < Duration::from_millis(500),
+        "300 帧用了 {:?}",
+        t0.elapsed()
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    ui.join_code_view();
+    assert_eq!(asked.load(Ordering::SeqCst), 1, "没回答之前只问一次");
+    answer.notify_one();
+    let mut got = None;
+    for _ in 0..100 {
+        got = ui.join_code_view();
+        if got.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(got, Some(Ok("VV1TEST".into())));
+    for _ in 0..100 {
+        assert!(ui.join_code_view().is_some());
+    }
+    assert_eq!(asked.load(Ordering::SeqCst), 1, "取到之后几秒内不再问");
+    ui.shutdown(Duration::from_secs(5)).await;
+    fake.abort();
+}
+
+/// 被控端运行中服务器没了：约半分钟后，界面（经通道）显示“与服务器失去联系”，画面服务的提示不受影响；
+/// 服务器回来后自动消失。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn losing_the_server_is_shown_through_the_channel() {
+    let cfg = |bind: std::net::SocketAddr| vv_server::ServerConfig {
+        http_bind: bind,
+        reflect_bind: Some("127.0.0.1:0".parse().unwrap()),
+        secret: [7; 32],
+        ..Default::default()
+    };
+    let srv = vv_server::start(cfg("127.0.0.1:0".parse().unwrap()))
+        .await
+        .unwrap();
+    let url = srv.url();
+    let bind: std::net::SocketAddr = url.trim_start_matches("http://").parse().unwrap();
+    let svc_dir = TempDir::new("s");
+    save_settings(&svc_dir.0, &url, "后台");
+    let addr = IpcAddr::parse(&svc_dir.0.join("h.sock").display().to_string());
+    let svc = Service::start(&svc_dir.0, random_base(), &addr).await;
+    svc.core.set_host_enabled(true);
+    let ui_dir = TempDir::new("u");
+    let ui = ui_core(&ui_dir.0, &addr);
+    let st = wait_for(&ui, 25, "运行", |s| s.host.phase == HostPhase::Running).await;
+    assert_eq!(st.host.server_notice, None);
+    srv.shutdown().await;
+    let st = wait_for(&ui, 75, "显示失去联系", |s| {
+        s.host
+            .server_notice
+            .as_deref()
+            .is_some_and(|n| n.contains("与服务器失去联系"))
+    })
+    .await;
+    assert_eq!(st.host.phase, HostPhase::Running, "已经连着的不受影响");
+    let mut back = None;
+    for _ in 0..50 {
+        match vv_server::start(cfg(bind)).await {
+            Ok(s) => {
+                back = Some(s);
+                break;
+            }
+            Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+        }
+    }
+    let _back = back.expect("同一个端口重新启动");
+    wait_for(&ui, 60, "恢复后提示消失", |s| {
+        s.host.server_notice.is_none()
+    })
+    .await;
+    ui.shutdown(Duration::from_secs(5)).await;
+    svc.stop().await;
 }

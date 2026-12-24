@@ -67,6 +67,15 @@ async fn read_step<R: AsyncRead + Unpin>(r: &mut R) -> Result<PairMsg, Error> {
     }
 }
 
+/// 写一条配对消息，最多等 [`PAIR_STEP_TIMEOUT`]：对方不读（例如把流的接收窗口设成 0）时不能一直卡着，
+/// 否则配对锁不会放开。
+async fn write_step<W: AsyncWrite + Unpin>(w: &mut W, m: &PairMsg) -> Result<(), Error> {
+    match tokio::time::timeout(PAIR_STEP_TIMEOUT, write_msg(w, m)).await {
+        Err(_) => Err(Error::Timeout),
+        Ok(r) => r.map_err(|e| Error::Network(e.to_string())),
+    }
+}
+
 fn password(device_code: &str, pairing_code: &str) -> Password {
     Password::new(format!("vv-pair-v1|{device_code}|{pairing_code}").as_bytes())
 }
@@ -188,6 +197,8 @@ where
     .map_err(io)?;
     match read_step(r).await? {
         PairMsg::Done { device_name } => Ok(sanitize_name(&device_name)),
+        // 配对码是对的，但对方没能把本机存进信任列表。
+        PairMsg::Failed { .. } => Err(Error::HostStorage),
         _ => Err(Error::Protocol("意外的配对消息".into())),
     }
 }
@@ -201,11 +212,34 @@ pub(crate) struct PairStart {
 
 /// 被控端：告诉主控端“暂停配对中”，大约 `retry_after` 后恢复。
 pub(crate) async fn host_refuse_paused<W: AsyncWrite + Unpin>(w: &mut W, retry_after: Duration) {
-    let _ = write_msg(
+    let _ = write_step(
         w,
         &PairMsg::Failed {
             reason: PairFailReason::Paused,
             retry_after_secs: Some(retry_after.as_secs().max(1)),
+        },
+    )
+    .await;
+}
+
+/// 被控端：告诉主控端这次不处理了（排队的配对请求太多，或本机存不下配对结果）。
+pub(crate) async fn host_refuse_other<W: AsyncWrite + Unpin>(w: &mut W) {
+    let _ = write_step(
+        w,
+        &PairMsg::Failed {
+            reason: PairFailReason::Other,
+            retry_after_secs: None,
+        },
+    )
+    .await;
+}
+
+/// 被控端：配对结果已经存好，告诉主控端配对完成。
+pub(crate) async fn host_done<W: AsyncWrite + Unpin>(w: &mut W, my_name: &str) {
+    let _ = write_step(
+        w,
+        &PairMsg::Done {
+            device_name: my_name.to_string(),
         },
     )
     .await;
@@ -253,14 +287,14 @@ where
 /// 被控端一次配对的结果。
 #[derive(Debug)]
 pub(crate) enum HostPairOutcome {
-    /// 成功，附主控端名称。
+    /// 双方都确认了，附主控端名称。调用方存好信任之后再用 [`host_done`] 告诉主控端。
     Success { peer_name: String },
     /// 已发出被控端的确认值，但没有收到正确的主控端确认值：计一次失败。
     Failed(Error),
 }
 
-/// 被控端：在已经读到 `Start`、拿到配对锁之后完成握手。
-#[allow(clippy::too_many_arguments)]
+/// 被控端：在已经读到 `Start`、拿到配对锁之后核对配对码。自己有时间上限（写、读各 [`PAIR_STEP_TIMEOUT`]）；
+/// 发出 `Reply` 之后对方就能自己判断猜得对不对，所以调用方不能中途丢弃它而不计失败。
 pub(crate) async fn host_finish<R, W>(
     r: &mut R,
     w: &mut W,
@@ -269,7 +303,6 @@ pub(crate) async fn host_finish<R, W>(
     attempts_left: u32,
     ctl_id: &str,
     host_id: &str,
-    my_name: &str,
 ) -> HostPairOutcome
 where
     R: AsyncRead + Unpin,
@@ -293,7 +326,7 @@ where
         &start.msg_a,
         &msg_b,
     );
-    if let Err(e) = write_msg(
+    if let Err(e) = write_step(
         w,
         &PairMsg::Reply {
             spake: to_hex(&msg_b),
@@ -303,7 +336,7 @@ where
     )
     .await
     {
-        return HostPairOutcome::Failed(Error::Network(e.to_string()));
+        return HostPairOutcome::Failed(e);
     }
     let (confirm, name) = match read_step(r).await {
         Ok(PairMsg::Confirm {
@@ -316,13 +349,6 @@ where
     if parse_hash(&confirm) != Some(ctl_c) {
         return HostPairOutcome::Failed(Error::PairingFailed { attempts_left: 0 });
     }
-    let _ = write_msg(
-        w,
-        &PairMsg::Done {
-            device_name: my_name.to_string(),
-        },
-    )
-    .await;
     HostPairOutcome::Success {
         peer_name: sanitize_name(&name),
     }
@@ -373,19 +399,20 @@ mod tests {
                 Ok(s) => s,
                 Err(_) => return None,
             };
-            Some(
-                host_finish(
-                    &mut br,
-                    &mut bw,
-                    start,
-                    &host_code,
-                    5,
-                    &host_seen_ctl,
-                    "HOST",
-                    "被控",
-                )
-                .await,
+            let r = host_finish(
+                &mut br,
+                &mut bw,
+                start,
+                &host_code,
+                5,
+                &host_seen_ctl,
+                "HOST",
             )
+            .await;
+            if matches!(r, HostPairOutcome::Success { .. }) {
+                host_done(&mut bw, "被控").await;
+            }
+            Some(r)
         });
         (ctl.await.unwrap(), host.await.unwrap())
     }

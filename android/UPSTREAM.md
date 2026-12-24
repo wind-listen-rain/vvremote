@@ -56,8 +56,12 @@
 3. `app/src/main/java/com/limelight/ui/StreamView.java`（2 处，2026-12-08）：加 `onCheckIsTextEditor`、`onCreateInputConnection`
    两个方法，转到 `:vvlink` 的 `input/ImeTarget`。只有在要呼出屏幕键盘时画面视图才自称文字编辑框，给输入法一个只发按键的
    输入连接（`inputType = TYPE_NULL`，按键仍走上游原有的 `onKey` → `handleKeyDown`）；其余时候和原来一样返回 false / null。
-4. `app/src/main/java/com/limelight/preferences/StreamSettings.java`（1 处）：Android 13 以前改了界面语言后，重启的是应用的入口界面
-   （`getLaunchIntentForPackage`），不是上游的电脑列表 `PcView`。`import com.limelight.PcView;` 留着没删（减少改动行数）。
+4. `app/src/main/java/com/limelight/preferences/StreamSettings.java`（2 处）
+   - Android 13 以前改了界面语言后，重启的是应用的入口界面（`getLaunchIntentForPackage`），不是上游的电脑列表 `PcView`。
+     `import com.limelight.PcView;` 留着没删（减少改动行数）。
+   - （2026-12-22，0.5.1）`SettingsFragment.onCreate` 的**最后**：去掉分辨率、帧率、码率和“解锁帧率”四项（加了一个小方法
+     `removeFrom`）。画质由 Rust 测速后选定，这几项改了不起作用。不能改 `preferences.xml` 或提前去掉：
+     `onCreate` 前面的代码会直接用这几个控件，找不到就空指针。上游在 `onCreate` 之后新增了用到它们的代码时要重新核对。
 
 ## 不改文件、在我们的清单里关掉的上游行为（`android/app/src/main/AndroidManifest.xml`）
 

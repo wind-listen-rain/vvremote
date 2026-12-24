@@ -42,6 +42,14 @@ unsafe-libopus = "0.2"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+# 计时精度（timeBeginPeriod、SetProcessInformation）。vv-desktop 用的是同一个版本。
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Media",
+    "Win32_System_Threading",
+] }
+
 [dev-dependencies]
 vv-server = { path = "../vv-server" }
 

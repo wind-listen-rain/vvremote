@@ -18,6 +18,9 @@ ROOT="$(pwd)"
 . "$HOME/.vv-tools/android/env.sh"
 export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/29.0.14206865"
 
+# 已发布版本（0.4.0、0.5.0）的签名证书指纹（公开信息，从任何一个已发布的 APK 里都能读出来）。
+RELEASE_CERT_SHA256=de04e563038bbbcc65396bc27a99070ecde3f663e7fe6b0deff4b9811ae8e40c
+
 VARIANT="${1:-release}"
 VERSION="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version *= *"\(.*\)"/\1/p' Cargo.toml)"
 if [ -z "$VERSION" ]; then
@@ -55,9 +58,22 @@ else
     OUT="$ROOT/dist/vv远程-$VERSION-安卓.apk"
 fi
 
-echo "== 3/3 复制产物并核对签名"
-mkdir -p "$ROOT/dist"
-cp "$APK" "$OUT"
+echo "== 3/3 核对签名并复制产物"
 APKSIGNER="$ANDROID_HOME/build-tools/37.0.0/apksigner"
-"$APKSIGNER" verify --print-certs "$OUT" | grep -E "certificate (DN|SHA-256)" || true
+if ! CERTS=$("$APKSIGNER" verify --print-certs "$APK" 2>&1); then
+    echo "$CERTS" >&2
+    echo "APK 的签名核对没有通过，没有复制到 dist/" >&2
+    exit 1
+fi
+echo "$CERTS" | grep -E "certificate (DN|SHA-256)" || true
+if [ "$VARIANT" != "debug" ] && ! echo "$CERTS" | grep -qi "certificate SHA-256 digest: $RELEASE_CERT_SHA256"; then
+    echo "签名证书和已经发布的版本不是同一个：用户装过旧版的话装不上去。没有复制到 dist/" >&2
+    exit 1
+fi
+mkdir -p "$ROOT/dist"
+if [ "$VARIANT" != "debug" ]; then
+    . "$ROOT/scripts/common.sh"
+    keep_old "$OUT"
+fi
+cp "$APK" "$OUT"
 ls -l "$OUT"

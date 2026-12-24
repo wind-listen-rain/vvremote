@@ -36,7 +36,7 @@ use vv_proto::session::probe_limits;
 use crate::control::ControlHandle;
 use crate::error::Error;
 use crate::net::PathInfo;
-use crate::pacer::{Pacer, ProbeItem, ProbeSink};
+use crate::pacer::{HighResTimer, Pacer, ProbeItem, ProbeSink};
 use crate::stats::{Stats, inc};
 
 use estimate::RELIABLE_STEPS;
@@ -706,6 +706,8 @@ pub(crate) async fn run_job(
     stats: &Stats,
     pacer: Option<&Pacer>,
 ) -> ProbeSent {
+    // 发送期间提高计时精度（Windows 默认约 15.6 毫秒，测速包会变成一大批一大批地发，怕突发的线路上会多丢包）。
+    let _hires = HighResTimer::begin();
     match (job, pacer) {
         (ProbeJob::Ramp(p), _) => {
             send_segments(conn, id, &p.segments(), p.packet_size, false, stop, stats).await

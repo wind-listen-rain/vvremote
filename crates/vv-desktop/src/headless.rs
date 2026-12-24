@@ -428,6 +428,8 @@ pub async fn run_connect(
     let mut sender = Sender::new(o.send_files.clone());
     let mut streaming_since: Option<Instant> = None;
     let mut asked_stop = false;
+    // 要配对码却没有给：按没连上算（退出码 1），免得脚本以为成功了。
+    let mut no_code = false;
     let mut tick = tokio::time::interval(Duration::from_millis(200));
     let interactive = std::io::stdin().is_terminal();
     let mut quit = crate::platform::quit_signals();
@@ -447,19 +449,21 @@ pub async fn run_connect(
                         .unwrap_or_default();
                         let line = line.trim().to_string();
                         if line.is_empty() {
+                            no_code = true;
                             core.disconnect();
                         } else {
                             core.submit_pairing_code(&line);
                         }
                     } else {
                         p.line("需要配对码：请加 --pairing-code <6 位数字> 再运行");
+                        no_code = true;
                         core.disconnect();
                     }
                 }
                 Some(CoreEvent::Milestone(_) | CoreEvent::Mark(_)) => {}
                 Some(CoreEvent::SessionEnded(r)) => {
                     break match r {
-                        Ok(()) => 0,
+                        Ok(()) => i32::from(no_code),
                         Err(m) => {
                             p.line(&format!("失败：{m}"));
                             1
@@ -532,6 +536,8 @@ pub async fn run_host_service(
         core.config().data_dir.display()
     ));
     host_ipc::restore_from_settings(&core);
+    // 没有人在旁边点“重试”：出错停止后自动再试。
+    let watchdog = core.start_service_watchdog(crate::core::watchdog::WatchdogOptions::default());
     let mut quit = crate::platform::quit_signals();
     tokio::select! {
         Some(sig) = quit.recv() => {
@@ -541,6 +547,9 @@ pub async fn run_host_service(
         _ = svc.shutdown_requested() => {
             p.line("收到 shutdown 命令，正在退出…");
         }
+    }
+    if let Some(w) = watchdog {
+        w.abort();
     }
     svc.stop().await;
     core.shutdown(Duration::from_secs(20)).await;
@@ -660,7 +669,7 @@ fn print_status(
         }
     }
     println!("已信任的设备：{} 台", h.trusted.len());
-    if let Some(n) = &h.notice {
+    for n in h.server_notice.iter().chain(&h.notice) {
         println!("提示：{n}");
     }
     let b = &st.builtin;

@@ -189,4 +189,18 @@ public class UpdateCheckTest {
         assertFalse(g.ok());
         assertTrue(g.errors.get(0), g.errors.get(0).contains("https"));
     }
+
+    /** 首页点了“关闭”之后，在设置页（或菜单）主动检查到新版本，卡片要重新出现；自动检查和没有新版本时不算。 */
+    @Test
+    public void manualCheckReopensClosedCard() {
+        UpdateCheck.closeForNow("0.9.0");
+        assertTrue(UpdateCheck.isClosedForNow("0.9.0"));
+        assertFalse(UpdateCheck.isClosedForNow("0.9.1"));
+        assertFalse(UpdateCheck.isClosedForNow(null));
+        UpdateCheck.onChecked(false, UpdateCheck.Result.simple("available", "0.5.1"));
+        UpdateCheck.onChecked(true, UpdateCheck.Result.simple("up_to_date", "0.5.1"));
+        assertTrue(UpdateCheck.isClosedForNow("0.9.0"));
+        UpdateCheck.onChecked(true, UpdateCheck.Result.simple("available", "0.5.1"));
+        assertFalse(UpdateCheck.isClosedForNow("0.9.0"));
+    }
 }

@@ -36,6 +36,8 @@ public final class VvSession {
     private final Callback callback;
     private volatile long handle;
     private volatile boolean ended;
+    /** 已经请 Rust 断开，还没收到 ended。 */
+    private volatile boolean closing;
     /** Rust 已经发出 ended（在 Rust 的事件线程上置位，界面线程忙时也能看到）。 */
     private volatile boolean nativeEnded;
     private ConnectivityManager.NetworkCallback netCallback;
@@ -139,6 +141,11 @@ public final class VvSession {
         return ended;
     }
 
+    /** 已经在断开（用户点了断开、通知栏的断开等），还没收尾完。 */
+    public boolean isClosing() {
+        return closing && !ended;
+    }
+
     /**
      * 在界面线程上最多等 {@code timeoutMs} 毫秒，直到 Rust 收尾完毕（发出 ended）。
      * 只给“应用被划掉”这种马上就要被杀的场合用。返回是否等到了。
@@ -184,6 +191,7 @@ public final class VvSession {
         long h = handle;
         if (h != 0) {
             AppLog.i("主动断开");
+            closing = true;
             VvBridge.nativeClose(h);
         }
     }
@@ -194,40 +202,58 @@ public final class VvSession {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) {
             return; // registerDefaultNetworkCallback 要 Android 7；更老的系统靠 Rust 自己重连
         }
-        ConnectivityManager cm = context.getSystemService(ConnectivityManager.class);
+        ConnectivityManager cm = connectivityManager();
         if (cm == null) {
             return;
         }
         netCallback = new ConnectivityManager.NetworkCallback() {
             @Override
             public void onAvailable(Network network) {
-                notifyNetworkChanged("可用");
+                onMain("可用");
             }
 
             @Override
             public void onLost(Network network) {
-                notifyNetworkChanged("断开");
+                onMain("断开");
             }
 
             @Override
             public void onLinkPropertiesChanged(Network network, LinkProperties lp) {
-                notifyNetworkChanged("地址变化");
+                onMain("地址变化");
+            }
+
+            /** Android 7 的回调在系统的线程上，转回界面线程；8 起本来就在界面线程上。 */
+            private void onMain(String what) {
+                if (Looper.myLooper() == Looper.getMainLooper()) {
+                    notifyNetworkChanged(what);
+                } else {
+                    main.post(() -> notifyNetworkChanged(what));
+                }
             }
         };
         netQuietUntil = SystemClock.elapsedRealtime() + 1000;
         try {
-            cm.registerDefaultNetworkCallback(netCallback, main);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                cm.registerDefaultNetworkCallback(netCallback, main);
+            } else {
+                cm.registerDefaultNetworkCallback(netCallback); // 带 Handler 的重载要 Android 8
+            }
         } catch (RuntimeException e) {
             AppLog.w("注册网络回调失败", e);
             netCallback = null;
         }
     }
 
+    /** 按名字取（minSdk 21：getSystemService(Class) 要 API 23）。 */
+    private ConnectivityManager connectivityManager() {
+        return (ConnectivityManager) context.getSystemService(Context.CONNECTIVITY_SERVICE);
+    }
+
     private void unregisterNetworkCallback() {
         if (netCallback == null) {
             return;
         }
-        ConnectivityManager cm = context.getSystemService(ConnectivityManager.class);
+        ConnectivityManager cm = connectivityManager();
         try {
             if (cm != null) {
                 cm.unregisterNetworkCallback(netCallback);

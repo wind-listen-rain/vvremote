@@ -1,4 +1,4 @@
-//! Windows（产品目标）。**这里的代码只交叉编译过，没有在 Windows 上运行过。**
+//! Windows（产品目标）。在 Mac 上交叉编译；2026-12 起在真机上用过（标准安装和完整安装都能被控制）。
 //!
 //! 依据 docs/bundling-notes.md：
 //! - 程序布局：`<程序目录>\sunshine\sunshine.exe`、`<程序目录>\moonlight\Moonlight.exe`；

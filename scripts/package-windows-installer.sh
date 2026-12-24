@@ -33,6 +33,25 @@ VERSION4="$(echo "$VERSION" | sed 's/[^0-9.].*$//').0"
 
 OUT="dist/vv远程-${VERSION}-Windows安装程序.exe"
 
+# 要包进去的 vvremote.exe 必须正好是这个版本：单独运行本脚本时，dist/ 里可能还是上一版的 exe
+# （2026-12-07 就这样把旧 exe 包成过新版本号）。版本不符时 vv-winres 返回错误，这里随之停下。
+WINRES=target/vv-winres/release/vv-winres
+if [ ! -x "$WINRES" ]; then
+    . "$HOME/.cargo/env"
+    cargo build --release --locked --quiet \
+        --manifest-path packaging/windows/vv-winres/Cargo.toml --target-dir target/vv-winres
+fi
+if ! "$WINRES" check "$SRC/vvremote.exe" --version "$VERSION" --name "vv远程"; then
+    echo "$SRC/vvremote.exe 不是 $VERSION 版，请先运行 ./scripts/package-windows.sh" >&2
+    exit 1
+fi
+# 版本号相同但源码在那之后改过：不拦，提醒一句。
+NEWER=$(find Cargo.toml Cargo.lock crates vendor -name target -prune -o -type f -newer "$SRC/vvremote.exe" -print | head -1)
+if [ -n "$NEWER" ]; then
+    echo "提醒：源码（例如 $NEWER）比 $SRC/vvremote.exe 新，安装程序里装的是改动之前的程序。" >&2
+    echo "      要包进最新的改动，请改用 ./scripts/package-windows.sh" >&2
+fi
+
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 
@@ -75,7 +94,9 @@ ROOT=$(pwd)
     "-DOUT_FILE=$TMP/vvremote-win64.exe" \
     packaging/windows/installer.nsi
 
-rm -f dist/vv远程-*-Windows安装程序.exe
+# 只动同版本的那一个，别的版本留着。
+. scripts/common.sh
+keep_old "$OUT"
 mv "$TMP/vvremote-win64.exe" "$OUT"
 echo "已生成 $OUT"
 ls -lh "$OUT"

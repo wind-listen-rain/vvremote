@@ -5290,7 +5290,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vv-agent"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "blake3",
@@ -5313,11 +5313,12 @@ dependencies = [
  "unsafe-libopus",
  "vv-proto",
  "vv-server",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "vv-android"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "iroh",
  "jni 0.21.1",
@@ -5327,7 +5328,7 @@ dependencies = [
 
 [[package]]
 name = "vv-bench"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -5337,7 +5338,7 @@ dependencies = [
 
 [[package]]
 name = "vv-client"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "rand 0.9.5",
  "serde",
@@ -5352,7 +5353,7 @@ dependencies = [
 
 [[package]]
 name = "vv-desktop"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "arboard",
@@ -5387,7 +5388,7 @@ dependencies = [
 
 [[package]]
 name = "vv-proto"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "blake3",
  "bytes",
@@ -5398,7 +5399,7 @@ dependencies = [
 
 [[package]]
 name = "vv-server"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "axum",

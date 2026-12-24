@@ -4,4 +4,6 @@
     <style name="VvTheme" parent="VvThemeBase">
         <item name="android:windowLightStatusBar">true</item>
     </style>
+
+    <style name="VvPrimaryButtonBase" parent="@android:style/Widget.Material.Button.Colored" />
 </resources>

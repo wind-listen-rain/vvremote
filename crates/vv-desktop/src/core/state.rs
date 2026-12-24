@@ -57,6 +57,9 @@ pub struct HostView {
     pub base_port: Option<u16>,
     /// 不影响运行、但用户应该知道的问题（例如画面服务正在重启、没有检测到显示器）。
     pub notice: Option<String>,
+    /// 与服务器之间的问题：失去联系，或者这个网络要先登录（两者不会同时出现）。与 `notice`（画面服务的问题）
+    /// 分开放，互不覆盖；恢复后清掉。旧的后台进程不发这个字段，按没有处理。
+    pub server_notice: Option<String>,
     /// 远程的键盘鼠标正被系统拦住（只在 Windows 上、有主控端连着时检测）。
     pub input_notice: Option<InputNotice>,
     /// 麦克风（把对方的声音放进本机的虚拟麦克风）。
@@ -103,7 +106,7 @@ pub struct HostMicView {
 /// 远程的键盘鼠标被系统拦住时，被控端界面上的提示。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InputNotice {
-    /// 一句话，例如“现在最前面的窗口（任务管理器）需要管理员权限，远程的键盘鼠标控制不了它。”
+    /// 一两句话，例如“现在最前面的窗口（任务管理器）需要管理员权限，远程的键盘鼠标控制不了它。……”
     pub text: String,
     /// 以管理员身份重新启动能解决（前台窗口权限更高的那一种）。
     pub offer_admin: bool,

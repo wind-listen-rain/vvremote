@@ -34,7 +34,7 @@ import com.vvremote.android.link.input.ModifierLatch;
 import com.vvremote.android.link.input.TextPlan;
 
 /**
- * 串流画面上 vv远程 自己加的一层：悬浮按钮和菜单、屏幕键盘、辅助键排、文字输入条、操作说明。
+ * 串流画面上 vv远程 自己加的一层：悬浮按钮和菜单、屏幕键盘、辅助键排、文字输入条、操作说明、画面上方的提示条。
  *
  * <p>这一层是串流界面自己窗口里的普通视图（{@code addContentView} 加在最上面），不是系统悬浮窗，不需要任何权限。
  * 空白处不接触摸（直接落到下面的画面上）；按钮、菜单、键排、输入条都把落在自己身上的触摸吃掉，不会漏给对面电脑。
@@ -84,6 +84,10 @@ public final class StreamOverlay implements FloatingButton.Callbacks, KeyBar.Cal
     private static final String TAG = "VvOverlay";
     /** 申请录音权限的请求码（结果不经 onRequestPermissionsResult：上游 Game 不转给我们，见 {@link #onWindowFocus}）。 */
     private static final int REQ_MIC = 0x7631;
+    /** 提示条离屏幕上边多远。 */
+    private static final int NOTICE_TOP_DP = 10;
+    /** 地方再小，菜单也至少留这么高（盖住一点辅助键也比缩没了好）。 */
+    private static final int MENU_MIN_DP = 150;
 
     private final Activity activity;
     private final View imeView;
@@ -98,8 +102,15 @@ public final class StreamOverlay implements FloatingButton.Callbacks, KeyBar.Cal
     private final TextBar textBar;
     private final FloatingButton fab;
     private final View scrim;
+    /** 菜单面板：上面是可以滚动的各项（{@link #menu}），下面是固定不动的一栏（{@link #menuFooter}，“断开连接”）。 */
+    private final LinearLayout menuPanel;
     private final ScrollView menuScroll;
     private final LinearLayout menu;
+    private final LinearLayout menuFooter;
+    /** 画面上方的提示条（正在重连、对方键鼠被拦住、线路拥堵）。不接触摸，点它等于点下面的画面。 */
+    private final TextView notice;
+    private final NoticeBoard notices = new NoticeBoard();
+    private final Runnable refreshNotice = this::refreshNotice;
     private final GuidePanel guide;
 
     private Mode mode = Mode.NONE;
@@ -118,6 +129,8 @@ public final class StreamOverlay implements FloatingButton.Callbacks, KeyBar.Cal
     private boolean micDeniedPrompt;
     /** 上次看到的麦克风开关（用来发现“对方说不能用、自动关掉了”）。 */
     private boolean micWasOn;
+    /** 菜单里麦克风那一项上次的内容。 */
+    private String micShown;
 
     public static StreamOverlay attach(Activity a, View imeView, KeySink sink, Host host) {
         return new StreamOverlay(a, imeView, sink, host);
@@ -181,6 +194,19 @@ public final class StreamOverlay implements FloatingButton.Callbacks, KeyBar.Cal
             }
         });
 
+        notice = Style.text(a, "", 15, Style.TEXT);
+        notice.setBackground(Style.panel(a));
+        notice.setPadding(Style.dp(a, 16), Style.dp(a, 9), Style.dp(a, 16), Style.dp(a, 9));
+        notice.setMaxWidth(Style.dp(a, 680));
+        notice.setGravity(Gravity.CENTER);
+        notice.setVisibility(View.GONE);
+        notice.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        FrameLayout.LayoutParams nlp = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+        nlp.topMargin = Style.dp(a, NOTICE_TOP_DP);
+        nlp.leftMargin = nlp.rightMargin = Style.dp(a, 12);
+        root.addView(notice, nlp);
+
         fab = new FloatingButton(a, prefs, this);
         root.addView(fab, new FrameLayout.LayoutParams(Style.dp(a, FloatingButton.SIZE_DP),
                 Style.dp(a, FloatingButton.SIZE_DP), Gravity.TOP | Gravity.START));
@@ -200,13 +226,23 @@ public final class StreamOverlay implements FloatingButton.Callbacks, KeyBar.Cal
         menu = new LinearLayout(a);
         menu.setOrientation(LinearLayout.VERTICAL);
         int mp = Style.dp(a, 6);
-        menu.setPadding(mp, mp, mp, mp);
+        menu.setPadding(mp, mp, mp, 0);
         menuScroll = new ScrollView(a);
-        menuScroll.setBackground(Style.panel(a));
+        menuScroll.setScrollbarFadingEnabled(false); // 放不下时一直显示滚动条，看得出下面还有
         menuScroll.addView(menu);
-        menuScroll.setVisibility(View.GONE);
-        menuScroll.setClickable(true);
-        root.addView(menuScroll, new FrameLayout.LayoutParams(Style.dp(a, 290),
+        menuFooter = new LinearLayout(a);
+        menuFooter.setOrientation(LinearLayout.VERTICAL);
+        menuFooter.setPadding(mp, 0, mp, mp);
+        menuPanel = new LinearLayout(a);
+        menuPanel.setOrientation(LinearLayout.VERTICAL);
+        menuPanel.setBackground(Style.panel(a));
+        menuPanel.addView(menuScroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f)); // 高度不够时只压缩这一块
+        menuPanel.addView(menuFooter, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        menuPanel.setVisibility(View.GONE);
+        menuPanel.setClickable(true);
+        root.addView(menuPanel, new FrameLayout.LayoutParams(Style.dp(a, 290),
                 ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.START));
 
         guide = new GuidePanel(a, this);
@@ -261,13 +297,48 @@ public final class StreamOverlay implements FloatingButton.Callbacks, KeyBar.Cal
             Toast.makeText(activity, m.message, Toast.LENGTH_LONG).show();
         }
         micWasOn = m.on;
-        if (menuScroll.getVisibility() == View.VISIBLE && !menuConfirming) {
+        // 连接状态每秒都会通知一次：麦克风这一项没变就不重建菜单，免得正好按着的那一项被换掉、点了没反应
+        String shown = m.on + "|" + m.sending + "|" + m.canToggle + "|" + m.text;
+        boolean same = shown.equals(micShown);
+        micShown = shown;
+        if (!same && menuPanel.getVisibility() == View.VISIBLE && !menuConfirming) {
             buildMenu();
             positionMenu();
         }
     }
 
+    /**
+     * 连接的情况（没有的传 null）：正在重连、对方键鼠被拦住、线路拥堵。连接状态每次通知都可以调，
+     * 内容没变就什么也不做（规则见 {@link NoticeBoard}）。
+     */
+    public void setNotices(String reconnect, String hostInput, String advice) {
+        notices.update(SystemClock.uptimeMillis(), reconnect, hostInput, advice);
+        refreshNotice();
+    }
+
+    private void refreshNotice() {
+        long now = SystemClock.uptimeMillis();
+        root.removeCallbacks(refreshNotice);
+        String t = notices.text(now);
+        if (t == null) {
+            notice.setVisibility(View.GONE);
+        } else {
+            if (!t.contentEquals(notice.getText())) {
+                notice.setText(t);
+            }
+            if (notice.getVisibility() != View.VISIBLE) {
+                notice.setVisibility(View.VISIBLE);
+                debug("提示条：" + t);
+            }
+        }
+        long next = notices.nextIn(now);
+        if (next >= 0) {
+            root.postDelayed(refreshNotice, next + 20);
+        }
+    }
+
     public void destroy() {
+        root.removeCallbacks(refreshNotice);
         releaseKeys();
         ImeTarget.setKeyObserver(null);
         ImeTarget.release(imeView);
@@ -435,13 +506,24 @@ public final class StreamOverlay implements FloatingButton.Callbacks, KeyBar.Cal
         reservedBottom = dock.getVisibility() == View.VISIBLE && bottom
                 ? lp.bottomMargin + dock.getHeight() : imeBottom;
         fab.setBottomReserved(reservedBottom);
+        // 旧系统上输入条、键排放在屏幕顶上时，提示条排在它们下面
+        FrameLayout.LayoutParams nlp = (FrameLayout.LayoutParams) notice.getLayoutParams();
+        int noticeTop = Style.dp(activity, NOTICE_TOP_DP)
+                + (dock.getVisibility() == View.VISIBLE && !bottom ? lp.topMargin + dock.getHeight() : 0);
+        if (nlp.topMargin != noticeTop) {
+            nlp.topMargin = noticeTop;
+            notice.setLayoutParams(nlp);
+        }
+        if (menuPanel.getVisibility() == View.VISIBLE) {
+            positionMenu(); // 菜单开着时键盘弹出或收起：重新摆一次
+        }
     }
 
     // ---- 悬浮按钮和菜单 ----
 
     @Override
     public void onButtonClick() {
-        if (menuScroll.getVisibility() == View.VISIBLE) {
+        if (menuPanel.getVisibility() == View.VISIBLE) {
             closePopups();
         } else {
             openMenu();
@@ -458,36 +540,38 @@ public final class StreamOverlay implements FloatingButton.Callbacks, KeyBar.Cal
         buildMenu();
         scrim.setBackgroundColor(0x00000000);
         scrim.setVisibility(View.VISIBLE);
-        menuScroll.setVisibility(View.VISIBLE);
+        menuPanel.setVisibility(View.VISIBLE);
         fab.setActive(true);
-        menuScroll.bringToFront();
+        menuScroll.scrollTo(0, 0);
+        menuPanel.bringToFront();
         positionMenu();
         debug("菜单已打开");
     }
 
     private void positionMenu() {
-        menuScroll.post(() -> {
+        menuPanel.post(() -> {
             int gap = Style.dp(activity, 8);
-            int w = menuScroll.getWidth(), h = menu.getHeight() + menuScroll.getPaddingTop() + menuScroll.getPaddingBottom();
-            int avail = root.getHeight() - reservedBottom - 2 * gap;
-            FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) menuScroll.getLayoutParams();
+            int w = menuPanel.getWidth(), h = menu.getHeight() + menuFooter.getHeight();
+            int avail = Math.max(Style.dp(activity, MENU_MIN_DP), root.getHeight() - reservedBottom - 2 * gap);
+            FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) menuPanel.getLayoutParams();
             int wantH = h > avail ? avail : ViewGroup.LayoutParams.WRAP_CONTENT;
             if (lp.height != wantH) {
                 lp.height = wantH;
-                menuScroll.setLayoutParams(lp);
+                menuPanel.setLayoutParams(lp);
             }
             int realH = Math.min(h, avail);
             float x = fab.isOnRight() ? fab.getTranslationX() - w - gap : fab.getTranslationX() + fab.getWidth() + gap;
             x = Math.max(gap, Math.min(x, root.getWidth() - w - gap));
             float y = fab.getTranslationY();
             y = Math.max(gap, Math.min(y, root.getHeight() - reservedBottom - realH - gap));
-            menuScroll.setTranslationX(x);
-            menuScroll.setTranslationY(y);
+            menuPanel.setTranslationX(x);
+            menuPanel.setTranslationY(y);
         });
     }
 
     private void buildMenu() {
         menu.removeAllViews();
+        menuFooter.removeAllViews();
         if (menuConfirming) {
             TextView q = Style.text(activity, "断开与对面电脑的连接？", 17, Style.TEXT);
             q.setTypeface(Typeface.DEFAULT_BOLD);
@@ -518,7 +602,7 @@ public final class StreamOverlay implements FloatingButton.Callbacks, KeyBar.Cal
             LinearLayout.LayoutParams olp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, Style.dp(activity, 44));
             olp.leftMargin = Style.dp(activity, 8);
             row.addView(ok, olp);
-            menu.addView(row);
+            menuFooter.addView(row);
             return;
         }
         boolean trackpad = host.isTrackpadMode();
@@ -560,7 +644,8 @@ public final class StreamOverlay implements FloatingButton.Callbacks, KeyBar.Cal
             item(title, m.on ? "点一下关掉。" + m.text : m.text, color, v -> toggleMic());
         }
         item("操作说明", "单击、右键、滚动、拖动怎么做", Style.TEXT, v -> showGuide(false));
-        item("断开连接", null, Style.DANGER, v -> {
+        // 固定在最下面，不跟着滚动：横屏开着键盘时地方小，也要一眼看得到
+        item(menuFooter, "断开连接", null, Style.DANGER, v -> {
             menuConfirming = true;
             buildMenu();
             positionMenu();
@@ -589,7 +674,7 @@ public final class StreamOverlay implements FloatingButton.Callbacks, KeyBar.Cal
         }
         // 没有录音权限：第一次（或者用户上次只是拒绝了一次）弹系统的对话框；已经被永久拒绝的，请用户去系统设置。
         boolean asked = prefs.getBoolean("mic_asked", false);
-        if (asked && !activity.shouldShowRequestPermissionRationale(Manifest.permission.RECORD_AUDIO)) {
+        if (asked && !canAskMicAgain()) {
             AppLog.i("麦克风权限之前被拒绝且不再询问，提示去系统设置");
             micDeniedPrompt = true;
             buildMenu();
@@ -611,6 +696,12 @@ public final class StreamOverlay implements FloatingButton.Callbacks, KeyBar.Cal
         }, 1500);
     }
 
+    /** 系统还会不会再弹录音权限的对话框（Android 6 以前安装时就给了，不会走到要问的地方）。 */
+    private boolean canAskMicAgain() {
+        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
+                && activity.shouldShowRequestPermissionRationale(Manifest.permission.RECORD_AUDIO);
+    }
+
     private void onWindowFocus(boolean hasFocus) {
         if (!hasFocus || !micPermissionPending) {
             return;
@@ -619,7 +710,7 @@ public final class StreamOverlay implements FloatingButton.Callbacks, KeyBar.Cal
         if (MicCapture.hasPermission(activity)) {
             AppLog.i("麦克风权限：允许");
             host.setMic(true);
-        } else if (!activity.shouldShowRequestPermissionRationale(Manifest.permission.RECORD_AUDIO)) {
+        } else if (!canAskMicAgain()) {
             AppLog.i("麦克风权限：拒绝，且不再询问");
             micDeniedPrompt = true;
             openMenu();
@@ -658,6 +749,10 @@ public final class StreamOverlay implements FloatingButton.Callbacks, KeyBar.Cal
     }
 
     private void item(String title, String sub, int color, View.OnClickListener l) {
+        item(menu, title, sub, color, l);
+    }
+
+    private void item(LinearLayout to, String title, String sub, int color, View.OnClickListener l) {
         LinearLayout it = new LinearLayout(activity);
         it.setOrientation(LinearLayout.VERTICAL);
         it.setGravity(Gravity.CENTER_VERTICAL);
@@ -675,7 +770,7 @@ public final class StreamOverlay implements FloatingButton.Callbacks, KeyBar.Cal
             it.addView(s);
         }
         it.setContentDescription(sub == null ? title : title + "，" + sub);
-        menu.addView(it, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+        to.addView(it, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
     }
 
@@ -723,7 +818,7 @@ public final class StreamOverlay implements FloatingButton.Callbacks, KeyBar.Cal
             // 点外面关掉说明：和点“知道了”一样
             onGuideClosed(guide.dontShowChecked());
         }
-        menuScroll.setVisibility(View.GONE);
+        menuPanel.setVisibility(View.GONE);
         scrim.setVisibility(View.GONE);
         menuConfirming = false;
         micDeniedPrompt = false;
@@ -732,7 +827,7 @@ public final class StreamOverlay implements FloatingButton.Callbacks, KeyBar.Cal
 
     private void relayout() {
         fab.place();
-        if (menuScroll.getVisibility() == View.VISIBLE) {
+        if (menuPanel.getVisibility() == View.VISIBLE) {
             positionMenu();
         }
         if (guide.getVisibility() == View.VISIBLE) {

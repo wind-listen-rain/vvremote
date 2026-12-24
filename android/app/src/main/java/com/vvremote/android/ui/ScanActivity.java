@@ -63,6 +63,8 @@ public class ScanActivity extends Activity implements TextureView.SurfaceTexture
     private TextView status;
     private HandlerThread camThread;
     private Handler cam;
+    /** 正在释放摄像头、马上要退出的线程（见 {@link #onDestroy}）。 */
+    private HandlerThread closingThread;
     /** 只在摄像头线程上读写。 */
     private Camera camera;
     private QrDecoder decoder;
@@ -134,6 +136,23 @@ public class ScanActivity extends Activity implements TextureView.SurfaceTexture
             }
         };
         dm.registerDisplayListener(displayListener, main);
+    }
+
+    /**
+     * 因系统设置变化（例如切换深色）重建时：等旧界面把摄像头放掉再让新界面打开，免得新的打不开。
+     * 平时离开这一页不等。
+     */
+    @Override
+    protected void onDestroy() {
+        HandlerThread t = closingThread;
+        if (isChangingConfigurations() && t != null) {
+            try {
+                t.join(1500);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+        super.onDestroy();
     }
 
     private void usePaste() {
@@ -413,7 +432,12 @@ public class ScanActivity extends Activity implements TextureView.SurfaceTexture
 
     /** 不支持连续对焦的摄像头：每 2 秒对一次焦。 */
     private void scheduleAutoFocus(final Camera c) {
-        cam.postDelayed(() -> {
+        // 对焦完成的回调可能排在“界面线程已经把 cam 置空”之后、“摄像头线程释放摄像头”之前
+        Handler h = cam;
+        if (h == null) {
+            return;
+        }
+        h.postDelayed(() -> {
             if (camera != c || !active) {
                 return;
             }
@@ -465,6 +489,7 @@ public class ScanActivity extends Activity implements TextureView.SurfaceTexture
         }
         if (t != null) {
             t.quitSafely();
+            closingThread = t;
         }
         camThread = null;
         cam = null;

@@ -482,3 +482,66 @@ async fn survives_random_loss_on_relay() {
     s.ctl.shutdown().await;
     s.host.shutdown().await;
 }
+
+/// 主控端开着麦克风突然消失（来不及告别），同一台设备马上重新连上：旧连接占的麦克风立即放开，
+/// 新连接不用等旧的超时就能打开，也不会先收到“另一台设备正在用”。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reconnected_device_gets_the_mic_back_at_once() {
+    let be = MemBackend::new();
+    let Setup2 {
+        _server: server,
+        _sunshine,
+        host,
+        mut host_events,
+        _host_dir,
+        ctl,
+        ctl_events,
+        ctl_dir,
+    } = setup_mic(
+        &be,
+        PathMode::Direct,
+        start_server(ServerOpts::default()).await,
+    )
+    .await;
+    ctl.shutdown().await;
+    drop(ctl_events);
+    let (url, code) = (server.url(), host.device_code());
+    let (cfg, c2) = (mic_ctl_cfg(&url, &ctl_dir), code.clone());
+    let (rt, dead) = tokio::task::spawn_blocking(move || {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let ctl = rt.block_on(async {
+            let (ctl, mut ev, _) = connect(cfg, &c2, None).await;
+            ctl.set_mic(true).unwrap();
+            wait_mic(&mut ev, 5, |v| v.sending).await;
+            ctl
+        });
+        (rt, ctl)
+    })
+    .await
+    .unwrap();
+    wait_host_event(&mut host_events, 5, |e| {
+        matches!(e, HostEvent::MicStarted { .. })
+    })
+    .await;
+    rt.shutdown_background();
+    std::mem::forget(dead); // 不让它的 drop 去关连接
+    let t0 = Instant::now();
+    let (ctl, mut ev, _) = connect(mic_ctl_cfg(&url, &ctl_dir), &code, None).await;
+    ctl.set_mic(true).unwrap();
+    wait_mic(&mut ev, 5, |v| {
+        assert_ne!(v.host, Some(MicState::Busy), "不该说别的设备正在用");
+        v.sending
+    })
+    .await;
+    assert!(t0.elapsed() < Duration::from_secs(8), "{:?}", t0.elapsed());
+    assert_eq!(
+        wait_stopped(&mut host_events, 5).await,
+        "同一台设备重新连上了"
+    );
+    assert!(until(5, || host.mic_active().is_some() && be.opens() == 2).await);
+    ctl.shutdown().await;
+}

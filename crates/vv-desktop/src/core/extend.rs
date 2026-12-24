@@ -21,7 +21,7 @@ use vv_proto::session::extend_state;
 pub const VDD_URL: &str = "https://github.com/VirtualDrivers/Virtual-Display-Driver";
 
 /// 没装驱动时给用户看的说明（被控端的设置页、主控端收到的原因都用它）。
-pub const VDD_HELP: &str = "要把别的设备当作这台电脑的副屏，需要先装免费开源的 Virtual Display Driver（虚拟显示器驱动，MIT 许可）。安装要管理员权限；vv远程 不会自动安装，也不会往系统里导入任何证书。装好后不用重启 vv远程。";
+pub const VDD_HELP: &str = "要把别的设备当作这台电脑的副屏，需要先装免费开源的 Virtual Display Driver（虚拟显示器驱动，MIT 许可）。安装要管理员权限；vv远程 不会自动安装，也不会往系统里导入任何证书。装好后不用重启 vv远程，重新连接一次就能用。";
 
 /// 两边的人同时操作会抢同一个鼠标指针（系统本身的限制），界面上提醒一句。
 pub const SHARED_POINTER_NOTE: &str =

@@ -36,7 +36,12 @@ import com.vvremote.android.stream.StreamOverlay;
  * <p>麦克风：开关是假的“对方”（{@code --es mic ready|no_device|busy|off|old}，默认 ready），但打开时真的用
  * {@link MicCapture} 录音（会申请录音权限），每秒在日志里记一次录到多少个采样；不发给任何人。
  *
- * <p>启动：{@code adb shell am start -n com.vvremote.android/.debug.OverlayPreviewActivity [--ez reset true] [--ez stream_started true] [--es mic ready]}
+ * <p>启动：{@code adb shell am start -n com.vvremote.android/.debug.OverlayPreviewActivity [--ez reset true] [--ez stream_started true] [--es mic ready]
+ * [--es notice reconnect|blocked|congested|all|cycle]}
+ *
+ * <p>画面上方的提示条：{@code --es notice} 取 reconnect（正在重连，常驻）、blocked（对方键鼠被拦住）、congested（线路拥堵，
+ * 文字里的数字每秒都变，用来看会不会刷屏）、all（后两条一起）、cycle（被拦住 → 重连 6 秒 → 恢复）、none（全部收起）。
+ * 预览开着时再用同样的命令换一个值即可（和真实连接一样，每秒通知一次）。
  */
 public class OverlayPreviewActivity extends Activity {
     static final String TAG = "VvPreview";
@@ -46,6 +51,9 @@ public class OverlayPreviewActivity extends Activity {
     private boolean micOn;
     private volatile long micSamples;
     private StreamOverlay overlayRef;
+    /** 假的连接状态（见类说明的 notice 参数）。 */
+    private String noticeMode = "none";
+    private int noticeSecs;
 
     @Override
     protected void onCreate(Bundle b) {
@@ -150,6 +158,7 @@ public class OverlayPreviewActivity extends Activity {
             }
         });
         overlayRef = overlay;
+        setNoticeMode(getIntent().getStringExtra("notice"));
         desk.overlay = overlay;
         desk.postDelayed(new Runnable() {
             @Override
@@ -158,6 +167,8 @@ public class OverlayPreviewActivity extends Activity {
                     Log.i(TAG, "麦克风录音中：已录 " + micSamples + " 个采样（"
                             + String.format(java.util.Locale.ROOT, "%.1f", micSamples / 48000.0) + " 秒）");
                 }
+                noticeSecs++;
+                pushNotices();
                 if (!isFinishing()) {
                     desk.postDelayed(this, 1000);
                 }
@@ -166,6 +177,33 @@ public class OverlayPreviewActivity extends Activity {
         if (getIntent().getBooleanExtra("stream_started", true)) {
             desk.postDelayed(overlay::onStreamStarted, 600);
         }
+    }
+
+    private void setNoticeMode(String mode) {
+        if (mode == null) {
+            return;
+        }
+        noticeMode = mode;
+        noticeSecs = 0;
+        Log.i(TAG, "提示条：" + mode);
+        pushNotices();
+    }
+
+    /** 和真实连接一样，每秒把当前情况告诉悬浮层一次。 */
+    private void pushNotices() {
+        if (overlayRef == null) {
+            return;
+        }
+        boolean cycle = "cycle".equals(noticeMode);
+        boolean all = "all".equals(noticeMode);
+        boolean reconnect = "reconnect".equals(noticeMode) || (cycle && noticeSecs >= 3 && noticeSecs < 9);
+        boolean blocked = "blocked".equals(noticeMode) || all || cycle;
+        boolean congested = "congested".equals(noticeMode) || all;
+        overlayRef.setNotices(
+                reconnect ? "网络不稳定，正在重新连接…" : null,
+                blocked ? "对方电脑上正在显示权限确认框或锁屏，暂时控制不了，需要对方电脑前的人处理。"
+                        + "对方安装 vv远程 时选“完整安装”，以后就能远程操作这类窗口。" : null,
+                congested ? "线路持续拥堵（丢包 " + (8 + noticeSecs % 5) + "%），画面可能会卡。可以降低画质后重新连接，或换个网络。" : null);
     }
 
     @Override
@@ -189,6 +227,7 @@ public class OverlayPreviewActivity extends Activity {
     @Override
     protected void onNewIntent(android.content.Intent i) {
         super.onNewIntent(i);
+        setNoticeMode(i.getStringExtra("notice"));
         String t = i.getStringExtra("type");
         View f = getCurrentFocus();
         if (t != null && f instanceof android.widget.EditText) {

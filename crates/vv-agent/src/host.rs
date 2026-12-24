@@ -38,9 +38,13 @@ use crate::net::{
 use crate::netcheck::{self, NetworkReport, PeerNetwork, describe_candidates};
 use crate::pacer::Pacer;
 use crate::pairing::{
-    HostPairOutcome, generate_pairing_code, host_finish, host_read_start, host_refuse_paused,
+    HostPairOutcome, generate_pairing_code, host_done, host_finish, host_read_start,
+    host_refuse_other, host_refuse_paused,
 };
-use crate::rendezvous::{Client, Picked, Reflector, pick_server, server_list, wait_for_addrs};
+use crate::rendezvous::{
+    Client, Picked, Reflector, pick_server, reflect_changed, server_list, wait_for_addrs,
+    worth_repicking,
+};
 use crate::stats::{LinkCounters, PaceView, Snapshot, Stats, StatsReport, StatsReporter};
 use crate::store::{
     self, HOST_KEY_FILE, HOST_STATE_FILE, HostState, TRUSTED_DEVICES_FILE, TrustStore,
@@ -53,8 +57,14 @@ use crate::{Tasks, default_device_name};
 
 /// 同时处理的未配对连接上限。
 const MAX_UNTRUSTED_CONNS: usize = 8;
-/// 未配对连接最多存活多久（只够完成一次配对握手）。
+/// 未配对的连接最多等多久才发来配对请求（开流、读流类型、读 `Start`）。
+///
+/// 只罩住这一段：之后的核对各步自己有时间上限。以前它罩住整个握手，对方拖到快到时才开始、收到
+/// 本机的确认值（已经能自己判断猜得对不对）后等着被掐断，就不计失败，可以一直猜下去。
 const UNTRUSTED_TIMEOUT: Duration = Duration::from_secs(45);
+/// 前面有别的配对握手时最多排队多久。要比主控端等回复的 15 秒短，对方才能收到“正忙”；
+/// 再久对方已经放弃了，处理它只会白记一次失败。
+const PAIR_QUEUE_TIMEOUT: Duration = Duration::from_secs(10);
 /// 一次配对失败后，下一次握手至少要等多久（减慢在线猜测）。
 const PAIR_FAILURE_DELAY: Duration = Duration::from_secs(1);
 /// 检查信任列表是否被别的进程修改（移除设备）的间隔。
@@ -63,6 +73,10 @@ const TRUST_CHECK_INTERVAL: Duration = Duration::from_secs(2);
 const REFLECT_INTERVAL: Duration = Duration::from_secs(20);
 /// 外部地址没变时，多久重新判断一次本机网络情况（NAT 类型、IPv6）。
 const NET_RECHECK_INTERVAL: Duration = Duration::from_secs(600);
+/// 地址反射失败时，最多多久去看一次服务器的反射端点是不是变了。
+const REFLECT_INFO_GAP: Duration = Duration::from_secs(60);
+/// 连续多久与服务器通信失败，才算“与服务器失去联系”（[`HostEvent::ServerContact`]）。
+const SERVER_LOST_AFTER: Duration = Duration::from_secs(30);
 
 /// 防猜配对码的限制：时间窗口内失败太多次就暂停接受新设备配对。
 ///
@@ -246,6 +260,12 @@ pub enum HostEvent {
     /// 这个网络要不要先在浏览器里登录（学校、酒店的 Wi-Fi）：访问服务器时被登录页顶替了为 `true`，
     /// 之后又能正常访问服务器时为 `false`。变了才发。界面可以显示 [`crate::CAPTIVE_PORTAL_MSG`]。
     NetworkLogin { required: bool },
+    /// 与会合服务器失去联系（`lost` 为 `true`：连续失败约 30 秒，这期间新的主控端连不进来，
+    /// 已经连着的不受影响），或者又联系上了（`false`）。变了才发。`error` 是最近一次失败的原因
+    /// （恢复时为 `None`），例如 [`Error::AccessDenied`] 表示服务器换了访问密钥。
+    ///
+    /// 与 [`HostEvent::NetworkLogin`] 互斥：同一时间最多一个成立，从一个变成另一个时先发前一个的解除。
+    ServerContact { lost: bool, error: Option<Error> },
     /// 一台主控端的麦克风开始放进本机的虚拟麦克风（`device` 是设备名）。
     MicStarted {
         peer_id: String,
@@ -469,8 +489,14 @@ struct Shared {
     relays: RelayAddrs,
     /// 现在用的服务器地址（连不上时会换成另一个候选地址）。
     link: RwLock<Picked>,
-    /// 换过几次服务器地址（地址反射任务据此重建反射客户端）。
+    /// 服务器地址或它的反射端点换过几次（地址反射任务据此重建反射客户端）；只经 [`Shared::link_changed`] 增加。
     link_gen: AtomicU64,
+    /// `link_gen` 变了，叫醒地址反射任务。
+    link_wake: tokio::sync::Notify,
+    /// 最近一次反射成功的服务器端口（0 表示还没有；测试用）。
+    reflected_port: AtomicU64,
+    /// 未配对的连接多久内要发来配对请求（毫秒；[`UNTRUSTED_TIMEOUT`]，测试里可以改短）。
+    untrusted_ms: AtomicU64,
     trust: TrustStore,
     state_file: PathBuf,
     /// 设备码与令牌。
@@ -622,6 +648,9 @@ impl Host {
             relays,
             link: RwLock::new(picked),
             link_gen: AtomicU64::new(0),
+            link_wake: tokio::sync::Notify::new(),
+            reflected_port: AtomicU64::new(0),
+            untrusted_ms: AtomicU64::new(UNTRUSTED_TIMEOUT.as_millis() as u64),
             state_file,
             reg: Mutex::new((code.clone(), token)),
             pairing: Mutex::new(PairingState {
@@ -645,6 +674,11 @@ impl Host {
             mic: Mutex::new(MicSlot::default()),
             cfg,
         });
+        if let Some(w) = shared.trust.repair() {
+            events.emit(HostEvent::Warning(format!(
+                "信任列表{w}。以前配对过的设备要重新配对"
+            )));
+        }
         events.emit(HostEvent::Registered { device_code: code });
         events.emit(HostEvent::PairingCodeChanged {
             pairing_code: st.pairing_code,
@@ -699,11 +733,16 @@ impl Host {
             tasks.spawn(async move {
                 let mut iv = tokio::time::interval(REFLECT_INTERVAL);
                 let mut last_check: Option<Instant> = None;
+                let mut last_info: Option<Instant> = None;
                 let mut seen_gen = 0u64;
                 loop {
                     let mut first = last_check.is_none();
-                    iv.tick().await;
-                    // 换了服务器地址：按新地址重建反射客户端（新地址可能在另一个网络上，外部地址也就不同）。
+                    tokio::select! {
+                        _ = iv.tick() => {}
+                        _ = sh.link_wake.notified() => {}
+                    }
+                    // 换了服务器地址，或者服务器重启后反射端点变了：重建反射客户端（新地址可能在另一个网络上，
+                    // 外部地址也就不同）。
                     let now_gen = sh.link_gen.load(Ordering::Relaxed);
                     if now_gen != seen_gen {
                         seen_gen = now_gen;
@@ -719,6 +758,11 @@ impl Host {
                         first = false;
                     }
                     let Some(r) = reflector.as_mut() else {
+                        // 服务器没开反射：判断一次就够了；以后换了服务器或它开了反射，上面会重建。
+                        if last_check.is_some() {
+                            continue;
+                        }
+                        last_check = Some(Instant::now());
                         let rep = netcheck::check(
                             &sh.ep,
                             Err("会合服务器没有开启地址反射".into()),
@@ -727,7 +771,7 @@ impl Host {
                         )
                         .await;
                         set_network_report(&sh, rep);
-                        return;
+                        continue;
                     };
                     let before = r.current();
                     // 第一次在启动时已经反射过（结果就是 before），不必再来一次。
@@ -735,11 +779,20 @@ impl Host {
                         (true, Some(a)) => Ok(a),
                         _ => r.refresh(&sh.ep).await,
                     };
+                    if main.is_ok() {
+                        sh.reflected_port
+                            .store(r.server_sock().port().into(), Ordering::Relaxed);
+                    }
                     if let Err(e) = &main
                         && !first
                     {
                         sh.events
                             .emit(HostEvent::Warning(format!("地址反射失败：{e}")));
+                        // 可能是服务器重启过、反射端点换了身份：重新读一次（变了会叫醒本任务重建）。
+                        if last_info.is_none_or(|t| t.elapsed() >= REFLECT_INFO_GAP) {
+                            last_info = Some(Instant::now());
+                            refresh_info(&sh).await;
+                        }
                     }
                     let changed = matches!(&main, Ok(a) if Some(*a) != before);
                     let due = last_check.is_none_or(|t| t.elapsed() >= NET_RECHECK_INTERVAL);
@@ -964,6 +1017,20 @@ impl Host {
         }
     }
 
+    /// 测试用：未配对的连接多久内要发来配对请求（默认 45 秒）。
+    #[doc(hidden)]
+    pub fn debug_set_untrusted_timeout(&self, d: Duration) {
+        self.shared
+            .untrusted_ms
+            .store(d.as_millis() as u64, Ordering::Relaxed);
+    }
+
+    /// 测试用：最近一次地址反射成功的服务器端口（0 表示还没有）。
+    #[doc(hidden)]
+    pub fn debug_reflected_port(&self) -> u16 {
+        self.shared.reflected_port.load(Ordering::Relaxed) as u16
+    }
+
     /// 正常退出：告诉所有主控端“被控端已退出”，然后关闭。
     pub async fn shutdown(self) {
         self.shutdown_with("被控端已退出").await
@@ -1073,7 +1140,7 @@ fn regenerate(sh: &Shared, reason: PairingCodeReason) -> String {
     code
 }
 
-/// 断开所有已不在信任列表里的（曾受信任的）连接。
+/// 断开所有已不在信任列表里的（曾受信任的）连接。列表读不出来时说不准，这一轮跳过。
 fn close_untrusted(sh: &Shared) {
     let victims: Vec<(Connection, String, Option<String>)> = sh
         .conns
@@ -1090,7 +1157,7 @@ fn close_untrusted(sh: &Shared) {
         })
         .collect();
     for (conn, peer, _name) in victims {
-        if sh.trust.get(&peer).is_none() && conn.close_reason().is_none() {
+        if conn.close_reason().is_none() && sh.trust.surely_untrusted(&peer) {
             conn.close(close::REVOKED.into(), b"revoked");
         }
     }
@@ -1119,30 +1186,43 @@ impl Shared {
     fn client(&self) -> Client {
         self.link.read().expect("锁中毒").client.clone()
     }
+
+    /// 服务器地址或它的反射端点变了：让地址反射任务马上重建反射客户端。
+    fn link_changed(&self) {
+        self.link_gen.fetch_add(1, Ordering::Relaxed);
+        self.link_wake.notify_one();
+    }
 }
 
-/// 连续几次与服务器通信失败后，重新从候选地址里选一个（只有一个候选地址时不选）。
+/// 连续几次与服务器通信失败后，重新从候选地址里选一个（只有一个地址时重新解析域名，见 [`worth_repicking`]）。
 const RESELECT_AFTER_FAILURES: u32 = 2;
 
 /// 每隔多久重新读一次服务器的 `/v1/info`，看它的候选地址有没有变（变了就发 [`HostEvent::Server`]）。
 const INFO_REFRESH_INTERVAL: Duration = Duration::from_secs(600);
 
-/// 重新选服务器地址。换了地址返回 `true`。
+/// 重新选服务器地址。换了地址（包括域名指向了新的 IP）返回 `true`。
 async fn reselect(sh: &Arc<Shared>) -> bool {
     let servers = sh.cfg.servers();
-    if servers.len() < 2 {
+    if !worth_repicking(&servers) {
         return false;
     }
-    let cur = sh.link.read().expect("锁中毒").url.clone();
+    let (cur, cur_ip) = {
+        let l = sh.link.read().expect("锁中毒");
+        (l.url.clone(), l.client.server_ip())
+    };
     match pick_server(&servers, sh.cfg.access_key.as_deref()).await {
-        Ok(p) if p.url != cur => {
-            tracing::info!("[服务器] {cur} 连不上了，改用 {}", p.url);
+        Ok(p) if p.differs_from(&cur, cur_ip) => {
+            tracing::info!(
+                "[服务器] {cur}（{cur_ip}）连不上了，改用 {}（{}）",
+                p.url,
+                p.client.server_ip()
+            );
             sh.events.emit(HostEvent::Server {
                 url: p.url.clone(),
                 addresses: p.info.addresses.clone(),
             });
             *sh.link.write().expect("锁中毒") = p;
-            sh.link_gen.fetch_add(1, Ordering::Relaxed);
+            sh.link_changed();
             save_state(sh);
             true
         }
@@ -1154,16 +1234,28 @@ async fn reselect(sh: &Arc<Shared>) -> bool {
     }
 }
 
-/// 重新读一次 `/v1/info`；服务器的候选地址变了就发事件。
+/// 重新读一次 `/v1/info`；服务器的候选地址变了就发事件，反射端点变了（服务器重启过）就重建反射客户端。
 async fn refresh_info(sh: &Arc<Shared>) {
-    let client = sh.client();
+    let (client, url) = {
+        let l = sh.link.read().expect("锁中毒");
+        (l.client.clone(), l.url.clone())
+    };
     if let Ok(info) = client.info().await {
-        let changed = {
+        let (changed, reflect) = {
             let mut l = sh.link.write().expect("锁中毒");
+            // 读的时候另一个任务换了服务器地址：这份回答不是现在这个地址的，不要。
+            if l.differs_from(&url, client.server_ip()) {
+                return;
+            }
             let changed = l.info.addresses != info.addresses;
+            let reflect = reflect_changed(&l.info, &info);
             l.info = info.clone();
-            changed.then(|| l.url.clone())
+            (changed.then(|| l.url.clone()), reflect)
         };
+        if reflect {
+            tracing::info!("[网络] 服务器的地址反射端点变了（多半重启过），重新建立");
+            sh.link_changed();
+        }
         if let Some(url) = changed {
             sh.events.emit(HostEvent::Server {
                 url,
@@ -1181,23 +1273,93 @@ fn trouble(what: &str, e: &Error) -> String {
     }
 }
 
+/// 与服务器的联系状态：要不要先登录网络、是不是失去联系了。两者互斥，变了才给出事件。
+#[derive(Default)]
+struct Contact {
+    login: bool,
+    lost: bool,
+    /// 这一串失败从什么时候开始算“失去联系”的时间：第一次失败，或最近一次被登录页顶替。
+    since: Option<Instant>,
+    /// 从那时起失败了几次（含那一次）。
+    fails: u32,
+}
+
+/// 至少连着失败几次才算“失去联系”：电脑睡眠前后各失败一次，中间隔再久也不算。
+const SERVER_LOST_MIN_FAILS: u32 = 3;
+
+impl Contact {
+    /// 与服务器正常通信了一次。
+    fn ok(&mut self) -> Vec<HostEvent> {
+        self.since = None;
+        self.fails = 0;
+        let mut ev = Vec::new();
+        self.set_login(false, &mut ev);
+        self.set_lost(None, &mut ev);
+        ev
+    }
+
+    /// 通信失败了一次。
+    fn failed(&mut self, now: Instant, e: &Error) -> Vec<HostEvent> {
+        let mut ev = Vec::new();
+        self.fails += 1;
+        if *e == Error::CaptivePortal {
+            self.since = Some(now);
+            self.fails = 1;
+            self.set_lost(None, &mut ev);
+            self.set_login(true, &mut ev);
+        } else if now.duration_since(*self.since.get_or_insert(now)) >= SERVER_LOST_AFTER
+            && self.fails >= SERVER_LOST_MIN_FAILS
+        {
+            // 换到了别的网络，不再是登录页，但仍然连不上：改说失去联系。
+            self.set_login(false, &mut ev);
+            self.set_lost(Some(e), &mut ev);
+        }
+        ev
+    }
+
+    fn set_login(&mut self, required: bool, ev: &mut Vec<HostEvent>) {
+        if self.login != required {
+            self.login = required;
+            ev.push(HostEvent::NetworkLogin { required });
+        }
+    }
+
+    fn set_lost(&mut self, error: Option<&Error>, ev: &mut Vec<HostEvent>) {
+        if self.lost != error.is_some() {
+            self.lost = error.is_some();
+            ev.push(HostEvent::ServerContact {
+                lost: self.lost,
+                error: error.cloned(),
+            });
+        }
+    }
+}
+
+/// 写日志并发出 [`Contact`] 给出的事件。
+fn emit_contact(sh: &Shared, ev: Vec<HostEvent>) {
+    for e in ev {
+        match &e {
+            HostEvent::NetworkLogin { required: true } => {
+                tracing::warn!("[服务器] {}", crate::error::CAPTIVE_PORTAL_MSG)
+            }
+            HostEvent::NetworkLogin { required: false } => {
+                tracing::info!("[服务器] 访问服务器不再被转到登录页了")
+            }
+            HostEvent::ServerContact { error: Some(e), .. } => {
+                tracing::warn!("[服务器] 与服务器失去联系：{e}")
+            }
+            HostEvent::ServerContact { .. } => tracing::info!("[服务器] 又联系上服务器了"),
+            _ => {}
+        }
+        sh.events.emit(e);
+    }
+}
+
 async fn poll_loop(sh: Arc<Shared>) {
     let mut addr_watch = sh.ep.watch_addr();
     let mut failures = 0u32;
     let mut last_info = Instant::now();
-    // 网络是不是要先登录（变了才发事件）。
-    let mut login_needed = false;
-    let set_login = |now: bool, cur: &mut bool| {
-        if now != *cur {
-            *cur = now;
-            if now {
-                tracing::warn!("[服务器] {}", crate::error::CAPTIVE_PORTAL_MSG);
-            } else {
-                tracing::info!("[服务器] 网络已经能访问服务器了");
-            }
-            sh.events.emit(HostEvent::NetworkLogin { required: now });
-        }
-    };
+    let mut contact = Contact::default();
     loop {
         if last_info.elapsed() >= INFO_REFRESH_INTERVAL {
             last_info = Instant::now();
@@ -1216,13 +1378,12 @@ async fn poll_loop(sh: Arc<Shared>) {
             r = client.poll(&req) => match r {
                 Ok(Some(resp)) => {
                     failures = 0;
-                    set_login(false, &mut login_needed);
+                    emit_contact(&sh, contact.ok());
                     for p in resp.punches {
                         tokio::spawn(reverse_dial(sh.clone(), p));
                     }
                 }
                 Ok(None) => {
-                    set_login(false, &mut login_needed);
                     sh.events.emit(HostEvent::Warning(
                         "会合服务器不认识本机的注册（可能服务器重启过），正在重新注册".into(),
                     ));
@@ -1234,8 +1395,13 @@ async fn poll_loop(sh: Arc<Shared>) {
                             if code != c {
                                 sh.events.emit(HostEvent::Registered { device_code: code });
                             }
+                            emit_contact(&sh, contact.ok());
+                            // 服务器重启过：它的反射端点也换了身份。
+                            last_info = Instant::now();
+                            refresh_info(&sh).await;
                         }
                         Err(e) => {
+                            emit_contact(&sh, contact.failed(Instant::now(), &e));
                             sh.events.emit(HostEvent::Warning(trouble("重新注册失败", &e)));
                             tokio::time::sleep(Duration::from_secs(3)).await;
                         }
@@ -1243,9 +1409,7 @@ async fn poll_loop(sh: Arc<Shared>) {
                 }
                 Err(e) => {
                     failures += 1;
-                    if e == Error::CaptivePortal {
-                        set_login(true, &mut login_needed);
-                    }
+                    emit_contact(&sh, contact.failed(Instant::now(), &e));
                     if failures >= RESELECT_AFTER_FAILURES && reselect(&sh).await {
                         failures = 0;
                         continue;
@@ -1359,9 +1523,7 @@ async fn serve_conn(sh: Arc<Shared>, conn: Connection) {
                 false
             }
             Ok(_permit) => {
-                let r = tokio::time::timeout(UNTRUSTED_TIMEOUT, untrusted_phase(&sh, &conn, &peer))
-                    .await
-                    .unwrap_or(false);
+                let r = untrusted_phase(&sh, &conn, &peer).await;
                 if !r && conn.close_reason().is_none() {
                     conn.close(close::NOT_TRUSTED.into(), b"not trusted");
                 }
@@ -1376,12 +1538,24 @@ async fn serve_conn(sh: Arc<Shared>, conn: Connection) {
         trusted_phase(&sh, &conn, &peer).await;
     }
     mic_stop(&sh, Some(id), "连接已断开").await;
-    let gone = sh.conns.lock().expect("锁中毒").remove(&id);
+    let (gone, replaced) = {
+        let mut conns = sh.conns.lock().expect("锁中毒");
+        let gone = conns.remove(&id);
+        let replaced = conns
+            .values()
+            .any(|c| c.peer_id == peer && c.control.is_some());
+        (gone, replaced)
+    };
     if let Some(LiveConn {
         control: Some((name, _)),
         ..
     }) = gone
     {
+        if replaced {
+            // 同一台主控端已经用新连接接上了：它仍然连着，不能说“断开”（应用按身份从列表里删）。
+            tracing::info!("主控端「{name}」的旧连接已结束，它已经用新的连接接上了");
+            return;
+        }
         sh.events.emit(HostEvent::ControllerDisconnected {
             peer_id: peer,
             name,
@@ -1392,10 +1566,17 @@ async fn serve_conn(sh: Arc<Shared>, conn: Connection) {
 
 /// 未信任的连接：只允许一次配对握手。成功返回 `true`（连接随即转为受信任）。
 async fn untrusted_phase(sh: &Arc<Shared>, conn: &Connection, peer: &str) -> bool {
-    let Ok((mut send, mut recv)) = conn.accept_bi().await else {
+    let deadline = tokio::time::Instant::now()
+        + Duration::from_millis(sh.untrusted_ms.load(Ordering::Relaxed));
+    let Ok(Ok((mut send, mut recv))) = tokio::time::timeout_at(deadline, conn.accept_bi()).await
+    else {
         return false;
     };
-    match read_tag(&mut recv).await {
+    match tokio::time::timeout_at(deadline, read_tag(&mut recv))
+        .await
+        .ok()
+        .flatten()
+    {
         Some(STREAM_PAIR) => {}
         _ => {
             // 先以“未被信任”重置这条流（流重置会可靠重传），稍等再关闭连接，
@@ -1407,7 +1588,7 @@ async fn untrusted_phase(sh: &Arc<Shared>, conn: &Connection, peer: &str) -> boo
             return false;
         }
     }
-    if host_pairing(sh, &mut send, &mut recv, peer).await {
+    if host_pairing(sh, &mut send, &mut recv, peer, deadline).await {
         true
     } else {
         // 每条连接只能试一次。给对方一点时间读到失败结果再关闭。
@@ -1417,15 +1598,72 @@ async fn untrusted_phase(sh: &Arc<Shared>, conn: &Connection, peer: &str) -> boo
     }
 }
 
-/// 被控端的配对握手（含失败计数、自动换码）。成功返回 `true`。
+/// 一次已经开始核对的配对：在得到结论之前被丢弃（任务被取消）时，照样计一次失败。
+///
+/// 发出 `Reply` 之后对方就能自己判断这次猜得对不对，所以没有结论也必须算用掉了一次机会。
+struct PairAttempt<'a> {
+    sh: &'a Arc<Shared>,
+    peer: &'a str,
+    concluded: bool,
+}
+
+impl PairAttempt<'_> {
+    fn conclude(mut self) {
+        self.concluded = true;
+    }
+}
+
+impl Drop for PairAttempt<'_> {
+    fn drop(&mut self) {
+        if !self.concluded {
+            record_pair_failure(self.sh, self.peer);
+        }
+    }
+}
+
+/// 计一次配对失败：发事件；太多次时换配对码、暂停接受新设备配对。
+fn record_pair_failure(sh: &Arc<Shared>, peer: &str) {
+    let limits = sh.cfg.pairing_limits;
+    let now = Instant::now();
+    let (failures, pause) = {
+        let mut p = sh.pairing.lock().expect("锁中毒");
+        p.failures += 1;
+        p.last_failure = Some(now);
+        p.prune(now, limits.window);
+        p.recent_failures.push_back(now);
+        let pause = (p.recent_failures.len() as u32 >= limits.max_failures).then(|| {
+            let until = SystemTime::now() + limits.pause;
+            p.paused_until = Some((now + limits.pause, until));
+            p.recent_failures.clear();
+            p.pause_gen += 1;
+            (until, p.pause_gen)
+        });
+        (p.failures, pause)
+    };
+    sh.events.emit(HostEvent::PairingFailed {
+        peer_id: peer.to_string(),
+        consecutive_failures: failures,
+    });
+    if let Some((until, generation)) = pause {
+        regenerate(sh, PairingCodeReason::TooManyFailures);
+        sh.events.emit(HostEvent::PairingPaused { until });
+        spawn_pause_timer(Arc::downgrade(sh), limits.pause, generation);
+    } else if failures >= PAIR_MAX_FAILURES {
+        regenerate(sh, PairingCodeReason::TooManyFailures);
+    }
+}
+
+/// 被控端的配对握手（含失败计数、自动换码）。对方要在 `deadline` 之前发来 `Start`。成功返回 `true`。
 async fn host_pairing(
     sh: &Arc<Shared>,
     send: &mut SendStream,
     recv: &mut RecvStream,
     peer: &str,
+    deadline: tokio::time::Instant,
 ) -> bool {
     let code = sh.reg.lock().expect("锁中毒").0.clone();
-    let Ok(start) = host_read_start(recv, send, &code).await else {
+    let Ok(Ok(start)) = tokio::time::timeout_at(deadline, host_read_start(recv, send, &code)).await
+    else {
         return false;
     };
     // 暂停期间立即拒绝（不排队、不计失败）。
@@ -1433,7 +1671,11 @@ async fn host_pairing(
         return false;
     }
     // 串行处理配对握手，失败计数才准确；失败后至少隔一段时间才处理下一次。
-    let _guard = sh.pair_lock.lock().await;
+    let Ok(_guard) = tokio::time::timeout(PAIR_QUEUE_TIMEOUT, sh.pair_lock.lock()).await else {
+        tracing::info!("[配对] 前面还有别的配对没处理完，这次请对方稍后再试");
+        host_refuse_other(send).await;
+        return false;
+    };
     let wait = sh
         .pairing
         .lock()
@@ -1461,24 +1703,24 @@ async fn host_pairing(
                 .min(window_left),
         )
     };
-    let outcome = host_finish(
-        recv,
-        send,
-        start,
-        &pcode,
-        left,
+    // 从这里起，没有得到“成功”的结论就离开（包括任务被取消）都计一次失败。
+    let attempt = PairAttempt {
+        sh,
         peer,
-        &sh.my_id,
-        &sh.cfg.device_name,
-    )
-    .await;
+        concluded: false,
+    };
+    let outcome = host_finish(recv, send, start, &pcode, left, peer, &sh.my_id).await;
     match outcome {
         HostPairOutcome::Success { peer_name } => {
+            attempt.conclude();
+            // 先存好再告诉对方“完成”：存不下来时对方不能以为配对成功了。
             if let Err(e) = sh.trust.add(peer, &peer_name) {
                 sh.events
                     .emit(HostEvent::Warning(format!("保存信任列表失败：{e}")));
+                host_refuse_other(send).await;
                 return false;
             }
+            host_done(send, &sh.cfg.device_name).await;
             {
                 // 成功只清零“连续失败”；时间窗口内的失败记录保留，猜中前的失败照样计入。
                 let mut p = sh.pairing.lock().expect("锁中毒");
@@ -1493,33 +1735,7 @@ async fn host_pairing(
         }
         HostPairOutcome::Failed(e) => {
             tracing::debug!("配对失败：{e}");
-            let now = Instant::now();
-            let (failures, pause) = {
-                let mut p = sh.pairing.lock().expect("锁中毒");
-                p.failures += 1;
-                p.last_failure = Some(now);
-                p.prune(now, limits.window);
-                p.recent_failures.push_back(now);
-                let pause = (p.recent_failures.len() as u32 >= limits.max_failures).then(|| {
-                    let until = SystemTime::now() + limits.pause;
-                    p.paused_until = Some((now + limits.pause, until));
-                    p.recent_failures.clear();
-                    p.pause_gen += 1;
-                    (until, p.pause_gen)
-                });
-                (p.failures, pause)
-            };
-            sh.events.emit(HostEvent::PairingFailed {
-                peer_id: peer.to_string(),
-                consecutive_failures: failures,
-            });
-            if let Some((until, generation)) = pause {
-                regenerate(sh, PairingCodeReason::TooManyFailures);
-                sh.events.emit(HostEvent::PairingPaused { until });
-                spawn_pause_timer(Arc::downgrade(sh), limits.pause, generation);
-            } else if failures >= PAIR_MAX_FAILURES {
-                regenerate(sh, PairingCodeReason::TooManyFailures);
-            }
+            drop(attempt); // 计一次失败
             false
         }
     }
@@ -1544,7 +1760,11 @@ async fn refuse_if_paused(sh: &Arc<Shared>, send: &mut SendStream, peer: &str) -
 
 /// 暂停到期后自动恢复（期间被手动恢复或再次暂停则什么也不做）。
 fn spawn_pause_timer(sh: Weak<Shared>, pause: Duration, generation: u64) {
-    tokio::spawn(async move {
+    // 可能是在运行时关闭、任务被丢弃的过程中调用的：那时没有定时器也没关系（暂停到期与否按时刻判断）。
+    let Ok(rt) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    rt.spawn(async move {
         tokio::time::sleep(pause).await;
         let Some(sh) = sh.upgrade() else { return };
         let expired = {
@@ -1641,8 +1861,8 @@ async fn trusted_phase(sh: &Arc<Shared>, conn: &Connection, peer: &str) {
             let Some(tag) = read_tag(&mut recv).await else {
                 return;
             };
-            // 每条流都重新确认一次信任（可能刚被移除）。
-            if sh.trust.get(&peer).is_none() {
+            // 每条流都重新确认一次信任（可能刚被移除）；列表一时读不出来时，不动已经在用的连接。
+            if sh.trust.surely_untrusted(&peer) {
                 conn.close(close::REVOKED.into(), b"revoked");
                 return;
             }
@@ -1652,7 +1872,8 @@ async fn trusted_phase(sh: &Arc<Shared>, conn: &Connection, peer: &str) {
                 STREAM_PAIR => {
                     // 已受信任的设备重新配对（例如换了名字）；结果不影响当前信任。
                     let (mut send, mut recv) = (send, recv);
-                    let _ = host_pairing(&sh, &mut send, &mut recv, &peer).await;
+                    let deadline = tokio::time::Instant::now() + UNTRUSTED_TIMEOUT;
+                    let _ = host_pairing(&sh, &mut send, &mut recv, &peer, deadline).await;
                 }
                 _ => {
                     let mut send = send;
@@ -1960,8 +2181,27 @@ async fn control_stream(
             peer_features: hello.features,
         },
     );
-    if let Some(c) = sh.conns.lock().expect("锁中毒").get_mut(&conn.stable_id()) {
-        c.control = Some((name.clone(), handle.clone()));
+    if !legacy && sh.cfg.mic.is_some() {
+        *mic_h.lock().expect("锁中毒") = Some(handle.clone());
+    }
+    // 登记这条控制通道；同一台主控端以前的连接（应用被系统杀掉、断网后重连，旧连接还没超时）随之作废。
+    let replaced: Vec<(usize, Connection, ControlHandle)> = {
+        let me = conn.stable_id();
+        let mut conns = sh.conns.lock().expect("锁中毒");
+        if let Some(c) = conns.get_mut(&me) {
+            c.control = Some((name.clone(), handle.clone()));
+        }
+        conns
+            .iter()
+            .filter(|(id, c)| **id != me && c.peer_id == peer)
+            .filter_map(|(id, c)| {
+                let (_, h) = c.control.as_ref()?;
+                Some((*id, c.conn.clone(), h.clone()))
+            })
+            .collect()
+    };
+    for (id, old, h) in replaced {
+        retire_conn(&sh, id, old, h, &name).await;
     }
     if !legacy {
         let net = sh.net.lock().expect("锁中毒").clone();
@@ -1974,18 +2214,15 @@ async fn control_stream(
             handle.input_state(blocked);
         }
         // 麦克风：告诉它现在能不能用。
-        if sh.cfg.mic.is_some() {
-            *mic_h.lock().expect("锁中毒") = Some(handle.clone());
-            if handle.peer_supports(vv_proto::session::features::MIC) {
-                let sh = sh.clone();
-                let h = handle.clone();
-                let id = conn.stable_id();
-                tokio::spawn(async move {
-                    if let Some(avail) = mic_availability(&sh).await {
-                        h.mic_state(&mic_state_for(&sh, id, &avail));
-                    }
-                });
-            }
+        if sh.cfg.mic.is_some() && handle.peer_supports(vv_proto::session::features::MIC) {
+            let sh = sh.clone();
+            let h = handle.clone();
+            let id = conn.stable_id();
+            tokio::spawn(async move {
+                if let Some(avail) = mic_availability(&sh).await {
+                    h.mic_state(&mic_state_for(&sh, id, &avail));
+                }
+            });
         }
     }
     sh.events.emit(HostEvent::ControllerConnected {
@@ -2015,6 +2252,25 @@ async fn control_stream(
         _ => {}
     }
 }
+
+/// 关掉同一台主控端留下的旧连接，先放开它占的麦克风。
+///
+/// 旧连接的另一头多半已经没了；万一还活着（同一个数据目录上开了两个主控程序），用“告别”加 `GOODBYE` 关闭码，
+/// 对方会结束会话并显示原因。**不能用别的关闭码**（例如 `DUPLICATE`）：主控端（包括已发布的版本）会当成断线自动重连，
+/// 两个程序就会互相挤掉、没完没了。
+async fn retire_conn(sh: &Arc<Shared>, id: usize, old: Connection, h: ControlHandle, name: &str) {
+    tracing::info!("主控端「{name}」用新的连接接上了，关闭它的旧连接");
+    h.goodbye(REPLACED_REASON);
+    mic_stop(sh, Some(id), "同一台设备重新连上了").await;
+    tokio::spawn(async move {
+        // 留一点时间把告别送出去（里面有原因）。
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        old.close(close::GOODBYE.into(), b"replaced");
+    });
+}
+
+/// 旧连接被同一台设备的新连接取代时告诉它的原因。
+const REPLACED_REASON: &str = "这台设备上的另一个 vv远程 连上了同一台电脑";
 
 /// 现在能不能用麦克风（在阻塞线程里问应用）。应用没提供麦克风时为 `None`。
 async fn mic_availability(sh: &Arc<Shared>) -> Option<MicAvailability> {
@@ -2283,4 +2539,63 @@ async fn serve_xfer(sh: Arc<Shared>, conn: Connection, cap: RateCap) {
         ft.set_link_relayed(&peer, epoch, r)
     })
     .await;
+}
+
+#[cfg(test)]
+mod contact_tests {
+    use super::*;
+
+    fn text(ev: &[HostEvent]) -> Vec<String> {
+        ev.iter()
+            .map(|e| match e {
+                HostEvent::NetworkLogin { required } => format!("login {required}"),
+                HostEvent::ServerContact { lost, error } => {
+                    assert_eq!(*lost, error.is_some());
+                    format!("lost {lost}")
+                }
+                e => panic!("{e:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn lost_after_half_a_minute_and_never_together_with_login() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let down = Error::ServerUnreachable("x".into());
+        let none: [&str; 0] = [];
+        let mut c = Contact::default();
+        assert_eq!(text(&c.ok()), none);
+        // 失败不到 30 秒：不说；到了说一次；恢复时清除。
+        assert_eq!(text(&c.failed(at(0), &down)), none);
+        assert_eq!(text(&c.failed(at(29), &down)), none);
+        assert_eq!(text(&c.failed(at(31), &down)), ["lost true"]);
+        assert_eq!(text(&c.failed(at(40), &down)), none);
+        assert_eq!(text(&c.ok()), ["lost false"]);
+        // 恢复后重新计时。
+        assert_eq!(text(&c.failed(at(50), &down)), none);
+        // 中间睡眠过：时间到了但只失败了两次，不说。
+        assert_eq!(text(&c.failed(at(80), &down)), none);
+        assert_eq!(text(&c.failed(at(81), &Error::AccessDenied)), ["lost true"]);
+        // 失去联系时遇到登录页：先清掉前一个。
+        assert_eq!(
+            text(&c.failed(at(90), &Error::CaptivePortal)),
+            ["lost false", "login true"]
+        );
+        // 登录页提示期间偶尔连不上：不改口。登录页不再出现、持续连不上 30 秒才改。
+        assert_eq!(text(&c.failed(at(95), &down)), none);
+        assert_eq!(text(&c.failed(at(100), &Error::CaptivePortal)), none);
+        assert_eq!(text(&c.failed(at(125), &down)), none);
+        assert_eq!(
+            text(&c.failed(at(131), &down)),
+            ["login false", "lost true"]
+        );
+        assert_eq!(text(&c.ok()), ["lost false"]);
+        // 登录后恢复。
+        assert_eq!(
+            text(&c.failed(at(200), &Error::CaptivePortal)),
+            ["login true"]
+        );
+        assert_eq!(text(&c.ok()), ["login false"]);
+    }
 }

@@ -37,8 +37,13 @@ pub enum Error {
     RelayUnavailable,
     /// 本地端口被占用。
     LocalPortInUse { addr: String, detail: String },
-    /// 在限定时间内没能与对方建立连接。
-    ConnectFailed(String),
+    /// 在限定时间内没能与对方建立连接。`relay_available` 表示服务器开着中转（这次请求了中转）：
+    /// 为 `true` 时直连和中转都没连通，多半是对方刚离线（服务器要约 1 分钟才知道）或服务器的中转端口没放行；
+    /// 为 `false` 时只能直连，双方网络都限制直连就会这样，让服务器开启中转有用。
+    ConnectFailed {
+        detail: String,
+        relay_available: bool,
+    },
     /// 第一次连接这台被控端，需要被控端屏幕上显示的配对码。
     PairingCodeRequired,
     /// 配对失败（配对码错误）。`attempts_left` 为 0 表示被控端已经换了新的配对码。
@@ -61,6 +66,8 @@ pub enum Error {
     HostBusy,
     /// 被控端正在启动（画面服务还没准备好）。
     HostStarting,
+    /// 配对码是对的，但被控端没能把本机存进信任列表（磁盘满、文件夹不可写等），配对没有完成。
+    HostStorage,
     /// 当前没有连上被控端。
     NotConnected,
     /// 被控端拒绝了 Sunshine PIN（附带原因）。
@@ -135,7 +142,7 @@ impl fmt::Display for Error {
                 f,
                 "无法监听本地 {addr}（{detail}）。如果本机也在运行 Sunshine，请换一个本地地址（例如 Windows 上的 127.0.0.2）；或检查是否已有另一个连接在使用这个地址"
             ),
-            Self::ConnectFailed(s) => write!(f, "没能连上被控端：{s}"),
+            Self::ConnectFailed { detail, .. } => write!(f, "没能连上被控端：{detail}"),
             Self::PairingCodeRequired => {
                 write!(f, "第一次连接这台电脑，需要输入对方屏幕上显示的 6 位配对码")
             }
@@ -182,6 +189,10 @@ impl fmt::Display for Error {
             Self::Revoked => write!(f, "被控端已移除对本机的信任，连接已断开"),
             Self::HostBusy => write!(f, "被控端正忙（同时有太多未配对的连接），请稍后再试"),
             Self::HostStarting => write!(f, "对方正在启动，请稍后再试"),
+            Self::HostStorage => write!(
+                f,
+                "对方电脑没能保存配对结果（可能是磁盘满了或文件夹不可写），请对方检查后再试"
+            ),
             Self::NotConnected => write!(f, "当前没有连上被控端"),
             Self::SunshinePinRejected(s) => write!(f, "被控端没能完成 Sunshine 配对：{s}"),
             Self::Timeout => write!(f, "等待对方回复超时"),

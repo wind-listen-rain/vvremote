@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 只在 Android 5 上用（见 values/styles.xml 的 VvPrimaryButtonBase） -->
+<selector xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:color="@color/vv_divider" android:state_enabled="false" />
+    <item android:color="@color/vv_accent" />
+</selector>

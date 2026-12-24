@@ -433,17 +433,50 @@ impl Pacer {
 
 /// Windows 上把系统计时精度提到 1 毫秒（默认约 15.6 毫秒，1 毫秒的节拍会变成 15 毫秒一批），
 /// drop 时恢复。其它系统本来就是毫秒级，什么也不做。
+///
+/// Windows 11 起，有窗口的进程在窗口被最小化、完全遮住时，系统默认可能不理会这个请求（微软
+/// `timeBeginPeriod`、`SetProcessInformation` 的文档），而“在后台运行”正是最小化。所以第一次用时另外声明
+/// “始终遵守本进程的计时精度请求”；旧系统不认识这个开关，调用失败，也没有这个问题，忽略。
 pub(crate) struct HighResTimer(());
 
 #[cfg(windows)]
-#[link(name = "winmm")]
-unsafe extern "system" {
-    fn timeBeginPeriod(period: u32) -> u32;
-    fn timeEndPeriod(period: u32) -> u32;
+use windows_sys::Win32::Media::{timeBeginPeriod, timeEndPeriod};
+
+/// 要求系统始终遵守本进程的计时精度请求（整个进程只需要说一次；没有精度请求时没有影响）。
+#[cfg(windows)]
+fn honor_timer_resolution() {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE,
+        ProcessPowerThrottling, SetProcessInformation,
+    };
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        // 控制掩码选中“忽略计时精度请求”这个机制，状态掩码为 0 表示关掉它。
+        let st = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+            StateMask: 0,
+        };
+        // SAFETY: 句柄是当前进程的伪句柄；指针指向活着的局部变量，大小与类型一致，系统只读它。
+        let ok = unsafe {
+            SetProcessInformation(
+                GetCurrentProcess(),
+                ProcessPowerThrottling,
+                std::ptr::from_ref(&st).cast(),
+                size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+            )
+        };
+        if ok == 0 {
+            tracing::debug!("系统不支持“始终遵守计时精度请求”（旧版 Windows），忽略");
+        }
+    });
 }
 
 impl HighResTimer {
     pub fn begin() -> Self {
+        #[cfg(windows)]
+        honor_timer_resolution();
         #[cfg(windows)]
         // SAFETY: 只传常数 1；与 drop 里的 timeEndPeriod(1) 一一配对（系统按进程计数）。
         unsafe {

@@ -121,7 +121,13 @@ fi
 verify_helpers() {
     for name in Moonlight Sunshine; do
         codesign --verify --deep --strict "$APP/Contents/Helpers/$name.app"
-        spctl -a -vv "$APP/Contents/Helpers/$name.app" 2>&1 | sed 's/^/    /'
+        # 先存下输出再判断：接管道的话只看得到 sed 的返回值，没通过也会继续出包。
+        if ! ASSESS=$(spctl -a -vv "$APP/Contents/Helpers/$name.app" 2>&1); then
+            echo "$ASSESS" | sed 's/^/    /' >&2
+            echo "$name.app 没有通过系统的公证检查，停止打包" >&2
+            exit 1
+        fi
+        echo "$ASSESS" | sed 's/^/    /'
     done
 }
 echo "检查拷出的 Moonlight.app 和 Sunshine.app 的签名："
@@ -150,7 +156,8 @@ cp packaging/macos/第一次打开必读.txt "$STAGE/第一次打开必读.txt"
 cp packaging/macos/README-zh.txt "$STAGE/使用说明.txt"
 # 窗口布局（图标位置、背景图）只能靠 AppleScript 操作访达来做，在没有图形界面授权的环境里不可靠，
 # 所以保持访达的默认外观。
-rm -f "$DMG"
+. scripts/common.sh
+keep_old "$DMG"
 hdiutil create -quiet -volname "$APP_NAME" -srcfolder "$STAGE" -fs HFS+ -format ULMO -ov "$DMG"
 hdiutil verify -quiet "$DMG"
 

@@ -150,12 +150,16 @@ pub async fn prepare(
         text.push_str(&format!("{k} = {v}\n"));
     }
     std::fs::write(&conf, text).map_err(|e| format!("无法写入 {}：{e}", conf.display()))?;
-    if !apps.exists() {
+    // 内容是固定的：文件没有、是空的、损坏了（例如上次写到一半断电），或者里面没有主控端要找的 “Desktop”，都重写。
+    if !apps_file_ok(&apps) {
+        if apps.exists() {
+            tracing::warn!("[本机] 画面服务的应用列表损坏或缺少桌面，重新生成");
+        }
         let json = serde_json::json!({
             "env": {},
-            "apps": [{ "name": "Desktop", "image-path": "desktop.png" }]
+            "apps": [{ "name": super::moonlight::APP_NAME, "image-path": "desktop.png" }]
         });
-        std::fs::write(&apps, serde_json::to_vec_pretty(&json).unwrap_or_default())
+        write_private(&apps, &serde_json::to_vec_pretty(&json).unwrap_or_default())
             .map_err(|e| format!("无法写入 {}：{e}", apps.display()))?;
     }
     if !creds.exists() {
@@ -199,6 +203,22 @@ pub async fn prepare(
         pid_file: p("sunshine.pid"),
         base_port,
     })
+}
+
+/// 应用列表能读、能解析，而且里面有主控端固定要找的那个应用（“Desktop”）。
+fn apps_file_ok(p: &Path) -> bool {
+    std::fs::read(p)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        .and_then(|v| {
+            v.get("apps")?.as_array().map(|a| {
+                a.iter().any(|x| {
+                    x.get("name").and_then(serde_json::Value::as_str)
+                        == Some(super::moonlight::APP_NAME)
+                })
+            })
+        })
+        .unwrap_or(false)
 }
 
 fn path_str(p: &Path) -> String {
@@ -473,6 +493,7 @@ pub struct SupervisorHandle {
     tx: mpsc::UnboundedSender<SupCmd>,
     status: watch::Receiver<SunshineStatus>,
     encoder_suspect: Arc<AtomicBool>,
+    permanent: Arc<AtomicBool>,
 }
 
 impl SupervisorHandle {
@@ -514,6 +535,12 @@ impl SupervisorHandle {
     pub fn last_exit_suspects_encoder(&self) -> bool {
         self.encoder_suspect.load(Ordering::SeqCst)
     }
+
+    /// 最近一次放弃（状态变为 `Failed`）是不是重试也没用的那种（没有录屏权限、文件夹不可写，
+    /// 见 [`SunshineIssue::is_permanent`]）。
+    pub fn last_failure_is_permanent(&self) -> bool {
+        self.permanent.load(Ordering::SeqCst)
+    }
 }
 
 /// 启动并看管 Sunshine。
@@ -526,6 +553,7 @@ pub fn supervise(
     let (tx, rx) = mpsc::unbounded_channel();
     let (st_tx, st_rx) = watch::channel(SunshineStatus::Starting);
     let suspect = Arc::new(AtomicBool::new(false));
+    let permanent = Arc::new(AtomicBool::new(false));
     tokio::spawn(supervisor_task(
         setup,
         spawner,
@@ -534,14 +562,17 @@ pub fn supervise(
         st_tx,
         on_event,
         suspect.clone(),
+        permanent.clone(),
     ));
     SupervisorHandle {
         tx,
         status: st_rx,
         encoder_suspect: suspect,
+        permanent,
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn supervisor_task(
     setup: SunshineSetup,
     spawner: SpawnFn,
@@ -550,6 +581,7 @@ async fn supervisor_task(
     status: watch::Sender<SunshineStatus>,
     on_event: Option<SunEventFn>,
     suspect: Arc<AtomicBool>,
+    permanent: Arc<AtomicBool>,
 ) {
     let emit = |e: SunEvent| {
         if let Some(f) = &on_event {
@@ -566,6 +598,7 @@ async fn supervisor_task(
     // 有意重启时，等新进程启动后（状态已变为 Starting）才回复，调用方之后看到的 Running 一定是新进程的。
     let mut restart_reply: Option<oneshot::Sender<()>> = None;
     'run: loop {
+        permanent.store(false, Ordering::SeqCst);
         // 这一次运行用新的日志文件；上一次的改名保留（最多 5 份），自检会把它们收集起来。
         rotate_log(&setup.log);
         mark("sunshine_spawn", "启动 Sunshine 进程");
@@ -644,6 +677,7 @@ async fn supervisor_task(
                                 child.stop(Duration::from_secs(5)).await;
                                 let _ = std::fs::remove_file(&setup.pid_file);
                                 suspect.store(false, Ordering::SeqCst);
+                                permanent.store(true, Ordering::SeqCst);
                                 let _ = status.send(SunshineStatus::Failed(i.message()));
                                 match idle_until_stop(&mut rx).await {
                                     Idle::Stop => return,
@@ -720,6 +754,7 @@ async fn supervisor_task(
         );
         if let Some(i) = issue.as_ref().filter(|i| i.is_permanent()) {
             suspect.store(false, Ordering::SeqCst);
+            permanent.store(true, Ordering::SeqCst);
             let _ = status.send(SunshineStatus::Failed(i.message()));
             match idle_until_stop(&mut rx).await {
                 Idle::Stop => return,
@@ -894,6 +929,37 @@ mod tests {
             "sunshine_client_connected"
         );
         assert_eq!(k("[x]: Info: something else"), "");
+    }
+
+    /// 应用列表：没有、空的、坏的、缺 “Desktop” 的都重新生成；好的（包括用户加过别的应用的）不动。
+    #[tokio::test]
+    async fn damaged_apps_file_is_rewritten() {
+        let dir = std::env::temp_dir().join(format!("vv-apps-{:x}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // 已有凭据文件时不会去运行程序。
+        std::fs::write(dir.join("sunshine_credentials.json"), "{}").unwrap();
+        let apps = dir.join("apps.json");
+        let prep = || prepare(&dir, Path::new("/nonexistent/sunshine"), 47989, "x", &[]);
+        for bad in [
+            None,
+            Some(&b""[..]),
+            Some(b"{\"env\":{},\"apps\":["),
+            Some(b"[]"),
+            Some(b"{\"apps\":[{\"name\":\"Steam\"}]}"),
+            Some(b"\xff\xfe"),
+        ] {
+            match bad {
+                Some(b) => std::fs::write(&apps, b).unwrap(),
+                None => assert!(!apps.exists()),
+            }
+            prep().await.unwrap();
+            assert!(apps_file_ok(&apps), "{bad:?}");
+        }
+        let custom = br#"{"env":{},"apps":[{"name":"Steam"},{"name":"Desktop"}]}"#;
+        std::fs::write(&apps, custom).unwrap();
+        prep().await.unwrap();
+        assert_eq!(std::fs::read(&apps).unwrap(), custom, "好的不动");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

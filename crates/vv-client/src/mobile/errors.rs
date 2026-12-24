@@ -12,6 +12,39 @@ pub const PEER_SERVER_UNREACHABLE: &str = "连不上当服务器的那台电脑�
 /// 找不到设备码对应的电脑时的说明（电脑版和移动端共用）。
 pub const DEVICE_NOT_FOUND: &str = "找不到这台电脑。可能是设备码不对，或者对方没有打开“允许控制本机”；也可能是对方换了服务器——请在对方电脑上点“添加设备”，在这台设备上重新扫码或粘贴连接码。";
 
+/// 直连和中转都没连通、而服务器开着中转时的说明（电脑版和移动端共用）：多半是对方刚离线，或中转端口没放行。
+pub const CONNECT_FAILED_WITH_RELAY: &str = "连不上对方电脑。对方可能刚刚离线（关机、睡眠或断网），请过一分钟再试；一直这样的话，请让服务器管理员检查服务器的中转端口（UDP）有没有放行。";
+
+/// 只能直连而没连通、服务器没开中转时的说明（电脑版和移动端共用）。
+pub const CONNECT_FAILED_NO_RELAY: &str =
+    "连不上对方电脑。双方网络可能都限制了直接连接，请让服务器管理员开启中转功能，或稍后再试。";
+
+/// 没连上对方时的说明：服务器开没开中转，该做的事不一样。
+pub fn connect_failed(relay_available: bool) -> &'static str {
+    if relay_available {
+        CONNECT_FAILED_WITH_RELAY
+    } else {
+        CONNECT_FAILED_NO_RELAY
+    }
+}
+
+/// 配对码是对的，但对方没能把本机存进信任列表时的说明（电脑版和移动端共用）。
+pub const HOST_STORAGE: &str = "配对码是对的，但对方电脑没能保存配对结果，所以没有连上。多半是对方的磁盘满了，或者 vv远程 的数据文件夹写不进去。请对方检查后再试一次。";
+
+/// 对方电脑的键盘鼠标被系统拦住时，主控端上显示的一句话（电脑版和移动端共用）。
+pub fn input_block_text(b: vv_agent::InputBlock) -> &'static str {
+    use vv_agent::InputBlock;
+    match b {
+        InputBlock::ElevatedWindow => {
+            "对方电脑最前面的窗口需要管理员权限，暂时控制不了它。可以请对方电脑前的人处理，或让对方用管理员身份运行 vv远程。对方安装 vv远程 时选“完整安装”，以后就能远程操作这类窗口。"
+        }
+        InputBlock::SecureDesktop => {
+            "对方电脑上正在显示权限确认框或锁屏，暂时控制不了，需要对方电脑前的人处理。对方安装 vv远程 时选“完整安装”，以后就能远程操作这类窗口。"
+        }
+        _ => "对方电脑暂时不接受远程的键盘鼠标操作。",
+    }
+}
+
 /// 稳定的错误代码（Java 侧可以按它分支）。**取值是对外约定，不能随便改**；新增的错误归到 `other`。
 ///
 /// | 代码 | 含义 |
@@ -53,7 +86,7 @@ pub fn error_code(e: &Error) -> &'static str {
         Error::Server(_) => "server_error",
         Error::RelayUnavailable => "relay_unavailable",
         Error::LocalPortInUse { .. } => "local_port_in_use",
-        Error::ConnectFailed(_) => "connect_failed",
+        Error::ConnectFailed { .. } => "connect_failed",
         Error::PairingPaused { .. } => "pairing_paused",
         Error::HostIdentityChanged { .. } => "identity_changed",
         Error::NotTrusted => "not_trusted",
@@ -88,7 +121,10 @@ pub fn user_message(e: &Error) -> String {
         Error::LocalPortInUse { addr, .. } => format!(
             "本机的端口 {addr} 已被占用（可能有另一个连接或应用正在使用）。请先断开其它连接后再试。"
         ),
-        Error::ConnectFailed(_) => "连不上对方电脑。双方网络可能都限制了直接连接，请让服务器管理员开启中转功能，或稍后再试。".into(),
+        Error::ConnectFailed {
+            relay_available, ..
+        } => connect_failed(*relay_available).into(),
+        Error::HostStorage => HOST_STORAGE.into(),
         Error::PairingCodeRequired => "第一次连接这台电脑，需要输入对方屏幕上显示的 6 位配对码。".into(),
         Error::PairingFailed { attempts_left: 0 } => "配对码不对。错误次数已达上限，对方的配对码已经更换，请向对方要新的配对码。".into(),
         Error::PairingFailed { attempts_left } => format!(
@@ -141,7 +177,15 @@ mod tests {
         assert!(user_message(&Error::ServerUnreachable("x".into())).starts_with("连不上服务器。"));
         for e in [
             Error::AccessDenied,
-            Error::ConnectFailed("x".into()),
+            Error::ConnectFailed {
+                detail: "x".into(),
+                relay_available: false,
+            },
+            Error::ConnectFailed {
+                detail: "x".into(),
+                relay_available: true,
+            },
+            Error::HostStorage,
             Error::RelayUnavailable,
             Error::PeerServerUnreachable("x".into()),
             Error::CaptivePortal,
@@ -152,5 +196,32 @@ mod tests {
                 assert!(!t.contains(bad), "{t}");
             }
         }
+    }
+
+    /// 没连上时，服务器开没开中转给的建议不同；开着时不能再叫人“开启中转”。
+    #[test]
+    fn connect_failed_depends_on_relay() {
+        let t = |relay_available| {
+            user_message(&Error::ConnectFailed {
+                detail: "x".into(),
+                relay_available,
+            })
+        };
+        assert!(t(true).contains("过一分钟") && t(true).contains("中转端口（UDP）"));
+        assert!(!t(true).contains("开启中转"), "{}", t(true));
+        assert!(t(false).contains("开启中转"));
+        // 代码不变（对外约定）。
+        assert_eq!(error_code(&Error::HostStorage), "other");
+        assert!(user_message(&Error::HostStorage).contains("没能保存配对结果"));
+    }
+
+    /// 被系统拦住的两种情况都告诉用户“完整安装”能解决。
+    #[test]
+    fn blocked_input_mentions_full_install() {
+        use vv_agent::InputBlock;
+        for b in [InputBlock::ElevatedWindow, InputBlock::SecureDesktop] {
+            assert!(input_block_text(b).contains("完整安装"));
+        }
+        assert!(!input_block_text(InputBlock::Unknown).contains("完整安装"));
     }
 }

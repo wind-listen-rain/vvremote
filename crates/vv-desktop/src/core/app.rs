@@ -78,6 +78,8 @@ pub struct CoreConfig {
     pub list_timeout: Duration,
     /// 连不上服务器时多久重试一次。
     pub host_retry: Duration,
+    /// 被服务器拒绝访问（密钥不对，或本机时间不准）时多久重试一次（不会比 `host_retry` 更勤）。
+    pub host_retry_denied: Duration,
     /// 连接库统计事件的间隔（界面上的延迟、码率按这个刷新）。
     pub stats_interval: Duration,
     /// 测试用：被控端不是 Windows 时也按 Mac 习惯互换按键（用来在 Mac 上验证换键位的整个流程和
@@ -142,6 +144,7 @@ impl CoreConfig {
             pin_delay: Duration::from_millis(500),
             list_timeout: Duration::from_secs(10),
             host_retry: Duration::from_secs(10),
+            host_retry_denied: super::errors::ACCESS_DENIED_RETRY,
             stats_interval: Duration::from_secs(2),
             keymap_swap_anywhere: std::env::var_os(ENV_TEST_KEYMAP_SWAP)
                 .is_some_and(|v| !v.is_empty()),
@@ -305,6 +308,57 @@ pub(crate) struct Inner {
     mic_applied: Mutex<(bool, String)>,
     /// 后台服务方式时：后台被控进程的代理。
     remote: OnceLock<Arc<RemoteHost>>,
+    /// 最近一次“允许控制本机”出错停止，过一会儿重试有没有用（见 `host_role::fail`）。后台被控进程的看护用。
+    pub host_retry_worthwhile: AtomicBool,
+    /// 正在关闭的“允许控制本机”关好之后要再打开（服务器设置变了，或者关闭途中用户又打开了）。
+    restart_pending: AtomicBool,
+    /// 正在列本机的声音设备（设置页每隔几秒刷新一次，上一次没列完就不再开一次）。
+    listing_audio: AtomicBool,
+    /// 后台服务方式：“添加设备”页的连接码缓存（见 [`Core::join_code_view`]）。
+    join_cache: Mutex<JoinCache>,
+}
+
+/// 从后台进程取来的连接码，以及它是按哪份设置取的。里面有访问密钥，不进日志（没有 `Debug`）。
+#[derive(Default)]
+struct JoinCache {
+    /// 连接码由这些内容决定；变了就作废。
+    key: Option<JoinKey>,
+    value: Option<Result<String, String>>,
+    fetched_at: Option<std::time::Instant>,
+    inflight: bool,
+}
+
+/// 决定连接码内容的几样：服务器地址、访问密钥、名称、内置服务器的候选地址；再加上连没连着后台进程。
+#[derive(Clone, PartialEq)]
+struct JoinKey {
+    servers: Vec<String>,
+    access_key: String,
+    names: (String, String),
+    builtin: Vec<String>,
+    connected: bool,
+}
+
+impl JoinKey {
+    fn of(s: &CoreState) -> Self {
+        Self {
+            servers: s.settings.servers(),
+            access_key: s.settings.access_key.clone(),
+            names: (s.settings.server_name.clone(), s.device_name.clone()),
+            builtin: s.builtin.addresses.clone(),
+            connected: s.host_service.as_ref().is_some_and(|h| h.connected),
+        }
+    }
+}
+
+/// 退出时，正在关闭的“允许控制本机”最多等多久。
+const HOST_STOP_LIMIT: Duration = Duration::from_secs(15);
+
+/// 连接码缓存多久后再取一次。
+const JOIN_REFRESH: Duration = Duration::from_secs(5);
+
+/// “允许控制本机”启动时用到、改了要重新打开才生效的设置：服务器地址、访问密钥、本机名称。
+fn host_inputs(s: &Settings) -> (Vec<String>, Option<String>, String) {
+    (s.servers(), s.access_key_opt(), device_name_of(s))
 }
 
 impl Inner {
@@ -517,6 +571,22 @@ impl Inner {
         self.state.lock().expect("锁中毒").device_name.clone()
     }
 
+    /// 等正在关闭的“允许控制本机”收完尾，最多等 `limit`；到时还没好就记一行日志，返回 `false`。
+    async fn wait_host_stopped(&self, limit: Duration) -> bool {
+        let t = std::time::Instant::now();
+        while self.read(|s| s.host.phase == HostPhase::Stopping) {
+            if t.elapsed() >= limit {
+                tracing::warn!(
+                    "[本机] “允许控制本机”{} 秒还没有关好，不再等，继续退出",
+                    limit.as_secs()
+                );
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        true
+    }
+
     pub fn track(&self, h: tokio::task::JoinHandle<()>) {
         let mut t = self.tasks.lock().expect("锁中毒");
         t.retain(|h| !h.is_finished());
@@ -668,13 +738,15 @@ impl Core {
             HostBackend::Local => None,
         };
         let store = SettingsStore::new(&cfg.data_dir);
-        let settings = store.load();
+        let (settings, settings_note) = store.load_with_note();
         let mut state = CoreState {
             device_name: device_name_of(&settings),
             settings,
             ..Default::default()
         };
         let (can_relaunch, running_as_admin) = crate::platform::admin_status();
+        // 设置文件读不了、改用了默认设置：告诉用户原来的文件在哪。
+        state.toast = settings_note;
         state.admin = AdminView {
             // 后台服务方式（两头都是）：被控由高权限的后台进程负责，不需要“以管理员身份重新启动”。
             can_relaunch: can_relaunch && !cfg.host_service && remote_addr.is_none(),
@@ -743,6 +815,10 @@ impl Core {
                 mic_cpal,
                 mic_applied: Mutex::new(mic_applied),
                 remote: OnceLock::new(),
+                host_retry_worthwhile: AtomicBool::new(true),
+                restart_pending: AtomicBool::new(false),
+                listing_audio: AtomicBool::new(false),
+                join_cache: Mutex::new(JoinCache::default()),
             }),
         };
         if let Some(addr) = remote_addr {
@@ -781,6 +857,11 @@ impl Core {
         self.inner.snapshot()
     }
 
+    /// 只读状态的一部分（不克隆整份）。
+    pub fn with_state<T>(&self, f: impl FnOnce(&CoreState) -> T) -> T {
+        self.inner.read(f)
+    }
+
     pub fn config(&self) -> &CoreConfig {
         &self.inner.cfg
     }
@@ -792,8 +873,10 @@ impl Core {
     /// 保存设置（整份替换，界面的“保存”用）。整份替换之后就不再有临时设置了。
     ///
     /// 后台服务方式：照常存进自己的设置文件，并把整份设置推给后台进程（它只采用被控相关的字段）。
+    /// “允许控制本机”正开着、改动影响到它时，见 [`Core::apply_host_inputs`]。
     pub fn save_settings(&self, s: Settings) -> Result<(), String> {
         *self.inner.persisted.lock().expect("锁中毒") = None;
+        let before = host_inputs(&self.inner.settings());
         self.inner.modify_settings(|cur| *cur = s.clone())?;
         if let Some(r) = self.remote() {
             self.remote_fire(
@@ -804,8 +887,23 @@ impl Core {
             );
             return Ok(());
         }
+        self.apply_host_inputs(&before);
         self.resume_host_if_waiting();
         Ok(())
+    }
+
+    /// 保存设置之后：服务器地址、访问密钥或本机名称变了，而“允许控制本机”正开着，就自动重新打开它，
+    /// 免得它一直用旧的设置（例如地址抄错时一直重试连不上的地址）。有设备正连着时不动，免得把对方断开。
+    fn apply_host_inputs(&self, before: &(Vec<String>, Option<String>, String)) {
+        if host_inputs(&self.inner.settings()) == *before {
+            return;
+        }
+        if self.inner.read(|s| s.host.connected.is_empty()) {
+            self.restart_host_if_running();
+        } else {
+            self.inner
+                .progress("[本机] 设置变了，但有设备正在控制本机，重新打开“允许控制本机”后才生效");
+        }
     }
 
     // ---------------- 后台服务方式（见 `core::host_ipc`） ----------------
@@ -844,11 +942,13 @@ impl Core {
     /// “允许控制本机”因为还没有选服务器而停着、现在有服务器了时自动重新打开。
     pub fn adopt_pushed_settings(&self, pushed: &Settings) -> Result<bool, String> {
         let mut changed = false;
+        let before = host_inputs(&self.inner.settings());
         self.inner
             .modify_settings(|s| changed |= s.adopt_pushed(pushed))?;
         if changed {
             tracing::info!("[通道] 采用了界面推来的设置（只取被控相关的几项）");
         }
+        self.apply_host_inputs(&before);
         self.resume_host_if_waiting();
         Ok(changed)
     }
@@ -882,6 +982,37 @@ impl Core {
 
     pub fn clear_toast(&self) {
         self.inner.update(|s| s.toast = None);
+    }
+
+    /// 显示完了：清掉这一条（期间已经换成别的提示时不动）。
+    pub fn clear_toast_if(&self, shown: &str) {
+        self.inner.update(|s| {
+            if s.toast.as_deref() == Some(shown) {
+                s.toast = None;
+            }
+        });
+    }
+
+    /// 后台被控进程：把提示取走（没有时为 `None`），由通道转发给界面。
+    pub(crate) fn take_toast(&self) -> Option<String> {
+        self.inner.state.lock().expect("锁中毒").toast.take()
+    }
+
+    pub(crate) fn inner(&self) -> &Arc<Inner> {
+        &self.inner
+    }
+
+    /// 后台被控进程：开始看护“允许控制本机”和内置服务器，出错停止后自动重试（见 `core::watchdog`）。
+    /// 别的进程（图形界面、无界面模式）不看护，返回 `None`。
+    pub fn start_service_watchdog(
+        &self,
+        opts: super::watchdog::WatchdogOptions,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        self.inner.cfg.host_service.then(|| {
+            self.inner
+                .rt
+                .spawn(super::watchdog::run(self.clone(), opts))
+        })
     }
 
     // ---------------- 导出日志 ----------------
@@ -977,10 +1108,27 @@ impl Core {
         if let Some(r) = self.remote() {
             return self.remote_fire(r, Command::SetHostEnabled { on: true });
         }
-        let phase = self.inner.snapshot().host.phase;
-        if !matches!(phase, HostPhase::Off | HostPhase::Failed(_)) {
+        // 判断和改阶段在同一把锁里做，连着调用两次也只会启动一份。
+        let try_start = || {
+            let mut st = self.inner.state.lock().expect("锁中毒");
+            match st.host.phase {
+                HostPhase::Off | HostPhase::Failed(_) => {
+                    st.host.phase = HostPhase::Starting("正在准备…".into());
+                    true
+                }
+                // 正在关闭：记下来，关好之后再打开。
+                HostPhase::Stopping => {
+                    self.inner.restart_pending.store(true, Ordering::SeqCst);
+                    false
+                }
+                HostPhase::Starting(_) | HostPhase::Running => false,
+            }
+        };
+        if !try_start() {
             return;
         }
+        self.inner.restart_pending.store(false, Ordering::SeqCst);
+        self.inner.repaint();
         let (tx, rx) = mpsc::unbounded_channel();
         *self.inner.host_tx.lock().expect("锁中毒") = Some(tx);
         let inner = self.inner.clone();
@@ -1014,6 +1162,12 @@ impl Core {
     }
 
     fn stop_host(&self) {
+        self.stop_host_then(false);
+    }
+
+    /// 关闭“允许控制本机”；`reopen` 时关好之后再打开（用那时最新的设置）。
+    fn stop_host_then(&self, reopen: bool) {
+        self.inner.restart_pending.store(reopen, Ordering::SeqCst);
         let tx = self.inner.host_tx.lock().expect("锁中毒").take();
         let Some(tx) = tx else {
             self.inner.update(|s| {
@@ -1030,18 +1184,27 @@ impl Core {
                     s.host.phase = HostPhase::Stopping;
                 }
             });
-            let inner = self.inner.clone();
+            let me = self.clone();
             let h = self.inner.rt.spawn(async move {
                 let _ = done_rx.await;
-                inner.update(|s| {
+                // 在锁里取走“还要打开”的记号：与 `start_host_without_remembering` 里记下它的那一步不会错开。
+                let mut reopen = false;
+                me.inner.update(|s| {
                     if matches!(s.host.phase, HostPhase::Failed(_) | HostPhase::Stopping) {
                         s.host.phase = HostPhase::Off;
                     }
+                    reopen = me.inner.restart_pending.swap(false, Ordering::SeqCst);
                 });
+                if reopen {
+                    me.start_host_without_remembering();
+                }
             });
             self.inner.track(h);
         } else {
             self.inner.update(|s| s.host.phase = HostPhase::Off);
+            if reopen {
+                self.start_host_without_remembering();
+            }
         }
     }
 
@@ -1100,13 +1263,7 @@ impl Core {
             );
         }
         if !self.host_cmd(HostCmd::Revoke(peer_id.to_string())) {
-            match vv_agent::revoke_trusted_device(&self.inner.cfg.data_dir, peer_id) {
-                Ok(Some(d)) => self.toast(format!("已移除「{}」", d.name)),
-                Ok(None) => {}
-                Err(e) => self.toast(friendly(&e)),
-            }
-            let t = self.inner.load_trusted();
-            self.inner.update(|s| s.host.trusted = t);
+            host_role::revoke_in_file(&self.inner, peer_id);
         }
     }
 
@@ -1119,21 +1276,9 @@ impl Core {
         if !running {
             return;
         }
-        let tx = self.inner.host_tx.lock().expect("锁中毒").take();
-        let Some(tx) = tx else { return };
-        let (done_tx, done_rx) = oneshot::channel();
-        if tx.send(HostCmd::Stop(done_tx)).is_err() {
-            return;
-        }
         self.inner
-            .progress("[本机] 服务器设置变了，重新打开“允许控制本机”");
-        let me = self.clone();
-        let h = self.inner.rt.spawn(async move {
-            let _ = done_rx.await;
-            me.inner.update(|s| s.host.phase = HostPhase::Off);
-            me.start_host_without_remembering();
-        });
-        self.inner.track(h);
+            .progress("[本机] 设置变了，重新打开“允许控制本机”");
+        self.stop_host_then(true);
     }
 
     // ---------------- 内置服务器 ----------------
@@ -1381,6 +1526,44 @@ impl Core {
         builtin_server::join_code(&self.inner.snapshot())
     }
 
+    /// “添加设备”页每一帧都调用的版本：从不等待。被控在本进程里时直接算；后台服务方式下只读缓存，
+    /// 内容变了或过了几秒就在后台再取一次（取到后请求重绘）。还没取到时为 `None`。
+    pub fn join_code_view(&self) -> Option<Result<String, String>> {
+        let Some(r) = self.remote() else {
+            return Some(builtin_server::join_code(&self.inner.snapshot()));
+        };
+        let key = self.inner.read(JoinKey::of);
+        let mut c = self.inner.join_cache.lock().expect("锁中毒");
+        if c.key.as_ref() != Some(&key) {
+            c.key = Some(key.clone());
+            c.value = None;
+            c.fetched_at = None;
+        }
+        if !c.inflight && c.fetched_at.is_none_or(|t| t.elapsed() >= JOIN_REFRESH) {
+            c.inflight = true;
+            let inner = self.inner.clone();
+            let h = self.inner.rt.spawn(async move {
+                let v = r.request(Command::JoinCode).await.and_then(|b| {
+                    b.value
+                        .and_then(|v| v.as_str().map(str::to_string))
+                        .ok_or_else(|| "后台服务的回答不对".to_string())
+                });
+                {
+                    let mut c = inner.join_cache.lock().expect("锁中毒");
+                    c.inflight = false;
+                    // 等回答期间内容又变了：这份作废，下一帧再取。
+                    if c.key.as_ref() == Some(&key) {
+                        c.value = Some(v);
+                        c.fetched_at = Some(std::time::Instant::now());
+                    }
+                }
+                inner.repaint();
+            });
+            self.inner.track(h);
+        }
+        c.value.clone()
+    }
+
     // ---------------- 主控端 ----------------
 
     /// 开始连接一台远程电脑。`pairing_code` 只在第一次连接时需要。
@@ -1448,11 +1631,18 @@ impl Core {
         }
     }
 
-    /// 在后台重新列一遍本机的声音设备（设置页打开时调用），结果放进状态的 `audio_devices`。
+    /// 在后台重新列一遍本机的声音设备（设置页打开时和打开期间每隔几秒调用），结果放进状态的 `audio_devices`。
     pub fn refresh_audio_devices(&self) {
+        if self.inner.listing_audio.swap(true, Ordering::SeqCst) {
+            return;
+        }
         let inner = self.inner.clone();
         let h = self.inner.rt.spawn(async move {
-            if let Ok(d) = tokio::task::spawn_blocking(super::mic::list_devices).await {
+            let r = tokio::task::spawn_blocking(super::mic::list_devices).await;
+            inner.listing_audio.store(false, Ordering::SeqCst);
+            if let Ok(d) = r
+                && inner.read(|s| s.audio_devices.as_ref() != Some(&d))
+            {
                 inner.update(|s| s.audio_devices = Some(d));
             }
         });
@@ -1855,13 +2045,19 @@ impl Core {
             r.stop();
         }
         let server_tx = self.inner.builtin_tx.lock().expect("锁中毒").take();
+        // 正在重新打开的不要再打开了。
+        self.inner.restart_pending.store(false, Ordering::SeqCst);
         let tx = self.inner.host_tx.lock().expect("锁中毒").take();
+        let remote = self.is_remote_host();
         let host_done = async {
             if let Some(tx) = tx {
                 let (done_tx, done_rx) = oneshot::channel();
                 if tx.send(HostCmd::Stop(done_tx)).is_ok() {
                     let _ = done_rx.await;
                 }
+            } else if !remote {
+                // 已经在关闭（刚点了关闭，或者正因为换设置而重新打开）：等它收完尾，免得留下画面服务。
+                self.inner.wait_host_stopped(HOST_STOP_LIMIT).await;
             }
         };
         let inner = self.inner.clone();
@@ -1877,7 +2073,12 @@ impl Core {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
         };
-        let _ = tokio::time::timeout(max, async { tokio::join!(host_done, ctl_done) }).await;
+        if tokio::time::timeout(max, async { tokio::join!(host_done, ctl_done) })
+            .await
+            .is_err()
+        {
+            tracing::warn!("{} 秒内没有收完尾，不再等，继续退出", max.as_secs());
+        }
         // 内置服务器最后停（被控端告别时还要用它）。
         if let Some(tx) = server_tx {
             let (done_tx, done_rx) = oneshot::channel();
@@ -1900,6 +2101,29 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 收尾卡住（一直停在“正在关闭”）时，退出不会一直等下去；关好了就马上返回。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn waiting_for_a_stuck_stop_is_bounded() {
+        let dir = std::env::temp_dir().join(format!("vv-app-{:x}", rand::random::<u64>()));
+        let core = Core::new(
+            tokio::runtime::Handle::current(),
+            CoreConfig::new(dir.clone()),
+        );
+        core.inner.update(|s| s.host.phase = HostPhase::Stopping);
+        let t = std::time::Instant::now();
+        assert!(
+            !core
+                .inner
+                .wait_host_stopped(Duration::from_millis(200))
+                .await
+        );
+        core.shutdown(Duration::from_millis(300)).await;
+        assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+        core.inner.update(|s| s.host.phase = HostPhase::Off);
+        assert!(core.inner.wait_host_stopped(Duration::from_secs(5)).await);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     /// 连上服务器后用服务器告诉的候选地址刷新设置；无界面模式的临时地址不落盘；本机当服务器时不改。
     #[test]

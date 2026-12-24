@@ -29,6 +29,26 @@ pub struct Moonlight {
     pub log_dir: PathBuf,
 }
 
+/// `list` 没能给出结论的两种情况。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ListError {
+    /// 在限定时间内没有结束（第一次运行时被安全软件扫描、线路延迟很高等），再试一次多半就好。
+    Slow,
+    /// 启动不了（附给用户看的原因）。
+    Failed(String),
+}
+
+impl std::fmt::Display for ListError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Slow => {
+                f.write_str("本机的画面客户端（Moonlight）启动太慢或没有响应，请再试一次。")
+            }
+            Self::Failed(m) => f.write_str(m),
+        }
+    }
+}
+
 impl Moonlight {
     fn spec(&self) -> ProcessSpec {
         ProcessSpec::new(&self.program).cwd_opt(self.cwd.as_deref())
@@ -38,7 +58,7 @@ impl Moonlight {
     ///
     /// `list` 一打印出结论（标准输出里出现应用名，或标准错误里说“没有配对”）就立即强制结束它，
     /// 不让它自己退出：Moonlight 6.2.0 自己退出时偶尔崩溃（见 [`run_until_answer`]）。
-    pub async fn is_paired(&self, addr: &str, timeout: Duration) -> Result<bool, String> {
+    pub async fn is_paired(&self, addr: &str, timeout: Duration) -> Result<bool, ListError> {
         let spec = self.spec().arg("list").arg(addr);
         match run_until_answer(&spec, timeout, list_verdict).await {
             Ok(Answer::Decided { value: paired, .. }) => {
@@ -58,7 +78,11 @@ impl Moonlight {
                 }
                 Ok(false)
             }
-            Err(e) => Err(format!("无法运行 Moonlight：{e}")),
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                tracing::warn!("Moonlight list {addr}：{e}");
+                Err(ListError::Slow)
+            }
+            Err(e) => Err(ListError::Failed(format!("无法运行 Moonlight：{e}"))),
         }
     }
 

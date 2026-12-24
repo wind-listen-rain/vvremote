@@ -670,6 +670,23 @@ public class StreamSettings extends Activity {
                     return true;
                 }
             });
+
+            // vv远程：分辨率、帧率、码率由连接层（Rust）测速后选定，这几项（和“解锁帧率”）改了不起作用，不显示。
+            // 必须放在最后：上面的代码要用到这些控件。
+            removeFrom("category_basic_settings", PreferenceConfiguration.RESOLUTION_PREF_STRING,
+                    PreferenceConfiguration.FPS_PREF_STRING, PreferenceConfiguration.BITRATE_PREF_STRING);
+            removeFrom("category_advanced_settings", PreferenceConfiguration.UNLOCK_FPS_STRING);
+        }
+
+        // vv远程：从某一类设置里去掉几项（找不到的跳过）。
+        private void removeFrom(String categoryKey, String... keys) {
+            PreferenceCategory category = (PreferenceCategory) findPreference(categoryKey);
+            for (String key : keys) {
+                Preference pref = category == null ? null : findPreference(key);
+                if (pref != null) {
+                    category.removePreference(pref);
+                }
+            }
         }
     }
 }

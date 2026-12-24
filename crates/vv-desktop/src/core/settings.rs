@@ -4,6 +4,8 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -323,6 +325,18 @@ impl Settings {
         self.version = SETTINGS_VERSION;
     }
 
+    /// 设置页点“保存”前调用：草稿是打开设置页时抄的一份，期间程序自己记下的东西（最近连接、测速和串流历史、
+    /// 本地地址分配、编码器、键位方案、开关）可能已经变了，从最新的 `now` 抄回来，免得被旧值盖掉。
+    /// 服务器相关的几项另外处理（见 `ui::server::sync_server_fields`）。
+    pub fn keep_runtime_fields(&mut self, now: &Settings) {
+        self.host_enabled = now.host_enabled;
+        self.setup_done = now.setup_done;
+        self.remembered = now.remembered.clone();
+        self.loopback_map = now.loopback_map.clone();
+        self.encoder_memory = now.encoder_memory.clone();
+        self.sunshine_keymap = now.sunshine_keymap.clone();
+    }
+
     /// 找到记住的电脑。
     pub fn remembered(&self, device_code: &str) -> Option<&RememberedHost> {
         self.remembered
@@ -535,12 +549,19 @@ impl Settings {
 #[derive(Debug, Clone)]
 pub struct SettingsStore {
     path: PathBuf,
+    /// 原来的文件读不出来、也没能留下备份：保存之前要先再试一次备份，免得把它盖掉。
+    unsaved_original: Arc<AtomicBool>,
 }
+
+/// 读设置文件遇到“占用、没有权限”之类的错误时试几次、每次隔多久。
+const LOAD_TRIES: u32 = 5;
+const LOAD_RETRY_GAP: std::time::Duration = std::time::Duration::from_millis(100);
 
 impl SettingsStore {
     pub fn new(data_dir: &Path) -> Self {
         Self {
             path: data_dir.join(SETTINGS_FILE),
+            unsaved_original: Arc::default(),
         }
     }
 
@@ -548,29 +569,83 @@ impl SettingsStore {
         &self.path
     }
 
-    /// 读设置；文件不存在时返回默认值。文件损坏时把它改名为 `.bak` 并返回默认值。
+    /// 读设置；文件不存在时返回默认值。文件损坏或读不了时留一份备份（`.bak`）并返回默认值。
     pub fn load(&self) -> Settings {
-        match std::fs::read_to_string(&self.path) {
-            Ok(s) => match serde_json::from_str::<Settings>(&s) {
-                Ok(mut v) => {
-                    v.migrate();
-                    v
+        self.load_with_note().0
+    }
+
+    /// 同 [`Self::load`]，用了默认值代替读不了的文件时，另给一句告诉用户的话（原来的文件在哪）。
+    pub fn load_with_note(&self) -> (Settings, Option<String>) {
+        let mut tries = 0;
+        let why = loop {
+            tries += 1;
+            match std::fs::read(&self.path) {
+                Ok(b) => match serde_json::from_slice::<Settings>(&b) {
+                    Ok(mut v) => {
+                        v.migrate();
+                        return (v, None);
+                    }
+                    // 内容不对（包括不是 UTF-8 文字）：再读也一样。
+                    Err(e) => break format!("内容损坏（{e}）"),
+                },
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return (Settings::default(), None);
                 }
-                Err(e) => {
-                    tracing::warn!(
-                        "设置文件 {} 格式不对（{e}），改用默认设置",
-                        self.path.display()
-                    );
-                    let _ = std::fs::rename(&self.path, self.path.with_extension("json.bak"));
-                    Settings::default()
-                }
-            },
-            Err(_) => Settings::default(),
+                // 可能正被别的程序占着（杀毒、备份软件）：等一下再读。
+                Err(e) if tries >= LOAD_TRIES => break format!("读不出来（{e}）"),
+                Err(_) => std::thread::sleep(LOAD_RETRY_GAP),
+            }
+        };
+        let backup = self.set_aside();
+        tracing::warn!(
+            "设置文件 {} {why}，改用默认设置；原文件：{}",
+            self.path.display(),
+            match &backup {
+                Some(p) => format!("另存为 {}", p.display()),
+                None => "暂时没能另存，保存新设置之前会再试".into(),
+            }
+        );
+        self.unsaved_original
+            .store(backup.is_none(), Ordering::SeqCst);
+        let kept = backup.as_deref().unwrap_or(&self.path);
+        (
+            Settings::default(),
+            Some(format!(
+                "设置文件读不了，已恢复成默认设置，请重新设置一次。原来的文件保存在 {}",
+                kept.display()
+            )),
+        )
+    }
+
+    /// 把现在的设置文件挪开留作备份（挪不动就拷贝一份），返回备份的位置。已有的备份不覆盖。
+    fn set_aside(&self) -> Option<PathBuf> {
+        let mut to = self.path.with_extension("json.bak");
+        if to.exists() {
+            to = self.path.with_extension(format!(
+                "json.{}-{:04x}.bak",
+                now_unix(),
+                rand::random::<u16>()
+            ));
         }
+        if std::fs::rename(&self.path, &to).is_ok() || std::fs::copy(&self.path, &to).is_ok() {
+            return Some(to);
+        }
+        // 拷贝到一半失败时不留半份。
+        let _ = std::fs::remove_file(&to);
+        None
     }
 
     /// 保存设置（原子替换，Unix 上权限 0600）。
     pub fn save(&self, s: &Settings) -> Result<(), String> {
+        if self.unsaved_original.load(Ordering::SeqCst) {
+            if self.path.exists() && self.set_aside().is_none() {
+                return Err(format!(
+                    "原来的设置文件 {} 读不了、也没能另存一份，为免丢掉里面的内容，这次没有保存。请检查它是不是被别的程序占着",
+                    self.path.display()
+                ));
+            }
+            self.unsaved_original.store(false, Ordering::SeqCst);
+        }
         let data = serde_json::to_vec_pretty(s).map_err(|e| e.to_string())?;
         write_private(&self.path, &data)
             .map_err(|e| format!("保存设置到 {} 失败：{e}", self.path.display()))
@@ -780,6 +855,97 @@ mod tests {
         std::fs::write(store.path(), br#"{"clipboard_sync":false}"#).unwrap();
         assert!(!store.load().clipboard_sync);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 读不了的几种情况：不是 UTF-8、一时没有权限、一直读不了。原来的内容都不会丢，并且告诉用户。
+    #[test]
+    fn unreadable_settings_are_kept_aside() {
+        let dir = std::env::temp_dir().join(format!("vv-settings-{:x}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = SettingsStore::new(&dir);
+        assert_eq!(
+            store.load_with_note(),
+            (Settings::default(), None),
+            "没有文件是正常的首次运行，不提示"
+        );
+        std::fs::write(store.path(), b"{\"server\":\"\xff\xfe\"}").unwrap();
+        let (s, note) = store.load_with_note();
+        assert_eq!(s, Settings::default());
+        assert!(note.unwrap().contains("vvremote.json.bak"));
+        assert_eq!(
+            std::fs::read(dir.join("vvremote.json.bak")).unwrap(),
+            b"{\"server\":\"\xff\xfe\"}"
+        );
+        // 第二次损坏：不覆盖上一份备份。
+        std::fs::write(store.path(), b"oops").unwrap();
+        assert!(store.load_with_note().1.is_some());
+        let baks = |d: &Path| {
+            std::fs::read_dir(d)
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().ends_with(".bak"))
+                .count()
+        };
+        assert_eq!(baks(&dir), 2);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |p: &Path, m| {
+                std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap()
+            };
+            let good = Settings {
+                server: "http://203.0.113.5:7843".into(),
+                ..Default::default()
+            };
+            store.save(&good).unwrap();
+            // 一时读不了（250 毫秒后恢复）：等一下就读到了，不算损坏。
+            mode(store.path(), 0o000);
+            let p = store.path().to_path_buf();
+            let t = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+            });
+            assert_eq!(store.load_with_note(), (good.clone(), None));
+            t.join().unwrap();
+            // 一直读不了、文件夹也不让改（没法备份）：用默认值，而且之后的保存不会盖掉它。
+            mode(store.path(), 0o000);
+            mode(&dir, 0o500);
+            assert!(store.load_with_note().1.is_some());
+            assert!(store.save(&Settings::default()).is_err());
+            mode(&dir, 0o700);
+            // 能备份了：先备份，再保存。
+            store.save(&Settings::default()).unwrap();
+            assert_eq!(baks(&dir), 3);
+            assert_eq!(store.load(), Settings::default());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 设置页打开期间程序自己记下的东西，保存时不被草稿里的旧值盖掉；用户改的照旧。
+    #[test]
+    fn saving_keeps_what_changed_meanwhile() {
+        let mut now = Settings::default();
+        let mut draft = now.clone();
+        now.remember("111111111", "刚连上的", 5);
+        now.loopback_for("111111111");
+        now.host_enabled = true;
+        now.setup_done = true;
+        now.sunshine_keymap = "mac".into();
+        now.encoder_memory = Some(EncoderMemory {
+            encoder: "nvenc".into(),
+            adapters: vec![],
+            saved_at: 1,
+        });
+        draft.stream.fps = 120;
+        draft.device_name = "新名字".into();
+        draft.keep_runtime_fields(&now);
+        assert_eq!(draft.remembered, now.remembered);
+        assert_eq!(draft.loopback_map, now.loopback_map);
+        assert_eq!(draft.encoder_memory, now.encoder_memory);
+        assert_eq!(draft.sunshine_keymap, "mac");
+        assert!(draft.host_enabled && draft.setup_done);
+        assert_eq!(draft.stream.fps, 120);
+        assert_eq!(draft.device_name, "新名字");
     }
 
     /// 设置格式 2 → 3 的迁移，以及新旧版本程序读对方写的文件。

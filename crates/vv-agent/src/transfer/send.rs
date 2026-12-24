@@ -3,6 +3,7 @@
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use bytes::Bytes;
@@ -16,8 +17,10 @@ use crate::pairing::{read_msg, write_msg};
 
 /// 等接收方回 `Ready` 最多多久（接收方续传前要把已有的部分读一遍算校验，几个 GB 要十几秒）。
 const READY_TIMEOUT: Duration = Duration::from_secs(300);
-/// 数据发完后等接收方说“保存好了”最多多久。
-const SAVED_TIMEOUT: Duration = Duration::from_secs(120);
+/// 数据都交给 QUIC 之后等接收方说“保存好了”：最多多久没有任何进展。
+///
+/// 那时本机的发送缓冲区里可能还有几十 MB 没送到，慢线路上要好几分钟，所以只要对方确认的位置还在前进就继续等。
+pub(super) const SAVED_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// 文件的修改时间（Unix 毫秒）；取不到时为 0。
 pub(crate) fn mtime_ms(meta: &std::fs::Metadata) -> u64 {
@@ -194,13 +197,22 @@ pub(crate) async fn run(inner: &Arc<Inner>, id: TransferId, peer: &str, link: Li
         tokio::task::spawn_blocking(move || read_file(&p, start, size, mtime, hasher, data_tx))
     };
     let (final_tx, mut final_rx) = oneshot::channel::<Result<XferMsg, Outcome>>();
+    // 对方确认收到的位置（只记前进）。
+    let (acked_tx, mut acked_rx) = watch::channel(start);
     let msgs = {
         let inner = inner.clone();
         tokio::spawn(async move {
             let mut final_tx = Some(final_tx);
             loop {
                 match read_msg::<_, XferMsg>(&mut recv).await {
-                    Ok(Some(XferMsg::Progress { received })) => inner.progress(id, received),
+                    Ok(Some(XferMsg::Progress { received })) => {
+                        inner.progress(id, received);
+                        acked_tx.send_if_modified(|a| {
+                            let forward = received > *a;
+                            *a = received.max(*a);
+                            forward
+                        });
+                    }
                     Ok(Some(m @ (XferMsg::Saved { .. } | XferMsg::Corrupt))) => {
                         if let Some(t) = final_tx.take() {
                             let _ = t.send(Ok(m));
@@ -283,15 +295,26 @@ pub(crate) async fn run(inner: &Arc<Inner>, id: TransferId, peer: &str, link: Li
     let _ = send.finish();
 
     // 5. 等对方核对、保存。
+    let quiet = Duration::from_millis(inner.saved_timeout_ms.load(Ordering::Relaxed));
+    let waited = async {
+        loop {
+            tokio::select! {
+                r = &mut final_rx => return Some(r),
+                _ = tokio::time::sleep(quiet) => return None,
+                // 有进展：重新计时。发送端没了说明最后的结果已经在 final_rx 里了。
+                _ = moved(&mut acked_rx) => {}
+            }
+        }
+    };
     let fin = tokio::select! {
-        r = tokio::time::timeout(SAVED_TIMEOUT, &mut final_rx) => r,
+        r = waited => r,
         _ = wait_cancel(&mut cancel) => {
             let _ = send.reset(stream_code::CANCELLED.into());
             return Outcome::Cancelled { by_peer: false };
         }
     };
     match fin {
-        Ok(Ok(Ok(XferMsg::Saved { name }))) => {
+        Some(Ok(Ok(XferMsg::Saved { name }))) => {
             let secs = t0.elapsed().as_secs_f64().max(1e-3);
             tracing::info!(
                 "[文件] 「{fname}」已发给「{peer_name}」，对方保存为「{}」；本次传了 {}，用时 {secs:.1} 秒，平均 {:.1} MB/s",
@@ -301,14 +324,21 @@ pub(crate) async fn run(inner: &Arc<Inner>, id: TransferId, peer: &str, link: Li
             );
             Outcome::Done
         }
-        Ok(Ok(Ok(XferMsg::Corrupt))) => {
+        Some(Ok(Ok(XferMsg::Corrupt))) => {
             tracing::warn!("[文件] 「{fname}」对方校验没通过，已删除");
             Outcome::Failed("对方收到的文件校验没通过，已删掉，请重试".into())
         }
-        Ok(Ok(Ok(_))) => Outcome::Retry("对方的回应看不懂".into()),
-        Ok(Ok(Err(o))) => o,
-        Ok(Err(_)) => Outcome::Retry("对方提前结束了".into()),
-        Err(_) => Outcome::Retry("等对方保存文件超时".into()),
+        Some(Ok(Ok(_))) => Outcome::Retry("对方的回应看不懂".into()),
+        Some(Ok(Err(o))) => o,
+        Some(Err(_)) => Outcome::Retry("对方提前结束了".into()),
+        None => Outcome::Retry("等对方保存文件超时".into()),
+    }
+}
+
+/// 对方确认的位置前进了（发送端被丢弃时永远等着）。
+async fn moved(rx: &mut watch::Receiver<u64>) {
+    if rx.changed().await.is_err() {
+        std::future::pending::<()>().await;
     }
 }
 

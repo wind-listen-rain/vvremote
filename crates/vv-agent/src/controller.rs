@@ -41,7 +41,9 @@ use crate::pairing::{normalize_pairing_code, run_controller};
 use crate::probe::{
     self, ProbePlan, ProbeResult, ProbeSlot, SustainPlan, SustainReport, SustainSecond,
 };
-use crate::rendezvous::{Client, Reflector, pick_server, server_list, wait_for_addrs};
+use crate::rendezvous::{
+    Client, Reflector, pick_server, reflect_changed, server_list, wait_for_addrs, worth_repicking,
+};
 use crate::stats::{
     LinkCounters, LinkQuality, PaceView, Snapshot, Stats, StatsReport, StatsReporter, inc,
 };
@@ -65,6 +67,30 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 /// 并再发一次打洞请求。正常情况下连接在 1 秒内建立，用不上它。每次重新查询会多占一个打洞请求的名额
 /// （服务器按设备码限流）和一对中转端口（空闲 30 秒后归还）。
 const RESEND_AFTER: [Duration; 2] = [Duration::from_secs(5), Duration::from_secs(10)];
+
+/// 会话结束后，发“已断开”之前最多等端点关闭多久。
+const CLOSE_WAIT: Duration = Duration::from_millis(300);
+
+/// 重连时两次尝试之间最多隔多久。
+const RETRY_MAX: Duration = Duration::from_secs(15);
+
+/// 同上，但服务器说“找不到这台电脑”或“尝试太多”时。
+///
+/// 服务器限制每个出口 IP 10 分钟内最多 20 次“找不到”，超过后一律拒绝，对方开机上线了也查不到，还连累同一个出口的
+/// 别人。按 1、2、4、8、16、32、45、45…… 秒的间隔，任意 10 分钟内最多 18 次（35 秒封顶时前面几次密集的加起来
+/// 会到 22 次）。代价是对方恢复后最多多等 45 秒。
+const RETRY_MAX_NOT_FOUND: Duration = Duration::from_secs(45);
+
+/// 这次失败后等多久再试；`next` 是下一次的基准间隔（连上后重置为 1 秒）。
+fn retry_delay(next: &mut Duration, e: &Error) -> Duration {
+    let cap = match e {
+        Error::DeviceNotFound | Error::RateLimited => RETRY_MAX_NOT_FOUND,
+        _ => RETRY_MAX,
+    };
+    let d = (*next).min(cap);
+    *next = (*next * 2).min(RETRY_MAX_NOT_FOUND);
+    d
+}
 
 /// 主控端配置。
 #[derive(Debug, Clone)]
@@ -343,7 +369,10 @@ impl Controller {
             mic_session_ended(&sh);
             let ep = sh.endpoint.lock().expect("锁中毒").take();
             if let Some(ep) = ep {
-                ep.close().await;
+                // 关端点要等各条连接（包括到服务器的地址反射）的关闭都得到确认，确认丢了就要等满约 3 秒。
+                // 关闭的包一开始就发出去了，剩下的放到后台等，不耽误告诉应用“已断开”。
+                let closing = tokio::spawn(async move { ep.close().await });
+                let _ = tokio::time::timeout(CLOSE_WAIT, closing).await;
             }
             sh.events.emit(ControllerEvent::Disconnected { error: err });
         });
@@ -685,6 +714,11 @@ async fn session(
     *sh.endpoint.lock().expect("锁中毒") = Some(ep.clone());
     let my_id = ep.id().to_string();
     let known = KnownHosts::new(cfg.data_dir.join(KNOWN_HOSTS_FILE));
+    if let Some(w) = known.repair() {
+        sh.events.emit(ControllerEvent::Warning(format!(
+            "记住的电脑列表{w}。以前连过的电脑要重新输入配对码"
+        )));
+    }
 
     let servers = cfg.servers();
     let picked = pick_server(&servers, cfg.access_key.as_deref()).await?;
@@ -694,7 +728,7 @@ async fn session(
     });
     let mut server_url = picked.url;
     let mut client = picked.client;
-    let info = picked.info;
+    let mut info = picked.info;
     let mut want_relay = cfg.path_mode != PathMode::Direct && info.relay;
     if cfg.path_mode == PathMode::Relay && !info.relay {
         return Err(Error::RelayUnavailable);
@@ -779,15 +813,19 @@ async fn session(
                 sh.events.emit(ControllerEvent::Reconnecting {
                     reason: e.to_string(),
                 });
-                tokio::time::sleep(backoff).await;
-                backoff = (backoff * 2).min(Duration::from_secs(15));
-                // 连不上服务器了（例如带着电脑从家里出门）：从候选地址里重新选一个。
+                tokio::time::sleep(retry_delay(&mut backoff, &e)).await;
+                // 连不上服务器了（例如带着电脑从家里出门，或者服务器的域名指向了新的 IP）：重新选一个地址。
                 if server_trouble
-                    && servers.len() > 1
+                    && worth_repicking(&servers)
                     && let Ok(p) = pick_server(&servers, cfg.access_key.as_deref()).await
-                    && p.url != server_url
+                    && p.differs_from(&server_url, client.server_ip())
                 {
-                    tracing::info!("[服务器] {server_url} 连不上了，改用 {}", p.url);
+                    tracing::info!(
+                        "[服务器] {server_url}（{}）连不上了，改用 {}（{}）",
+                        client.server_ip(),
+                        p.url,
+                        p.client.server_ip()
+                    );
                     sh.events.emit(ControllerEvent::Server {
                         url: p.url.clone(),
                         addresses: p.info.addresses.clone(),
@@ -799,8 +837,9 @@ async fn session(
                     want_relay = cfg.path_mode != PathMode::Direct && p.info.relay;
                     server_url = p.url;
                     client = p.client;
+                    info = p.info;
                 }
-                refresh_and_recheck(sh, &ep, &mut reflector, tasks).await;
+                refresh_and_recheck(sh, &ep, &client, &mut info, &mut reflector, tasks).await;
                 continue;
             }
         };
@@ -808,7 +847,7 @@ async fn session(
         pairing = None;
         backoff = Duration::from_secs(1);
         let p = plumbing.as_ref().expect("连接成功前已建好本地端口");
-        let info = ConnectedInfo {
+        let connected = ConnectedInfo {
             host_name: est.host_name.clone(),
             host_peer_id: est.host_peer.clone(),
             path: path_info(&est.conn, &sh.relays),
@@ -845,13 +884,13 @@ async fn session(
         *sh.control.lock().expect("锁中毒") = Some(est.control.clone());
         // 重连后的新连接上，被控端的平滑发送器还没有速率：重新下发。
         let pace = sh.pace_kbps.load(Ordering::Relaxed);
-        if info.pace_supported && pace > 0 && est.control.pace_set(pace).is_ok() {
+        if connected.pace_supported && pace > 0 && est.control.pace_set(pace).is_ok() {
             sh.stats.pace_kbps.store(pace as u64, Ordering::Relaxed);
         }
         *sh.current.lock().expect("锁中毒") = Some(est.conn.clone());
-        *sh.info.lock().expect("锁中毒") = Some(info.clone());
-        let mic_supported = info.mic_supported;
-        sh.events.emit(ControllerEvent::Connected(info));
+        *sh.info.lock().expect("锁中毒") = Some(connected.clone());
+        let mic_supported = connected.mic_supported;
+        sh.events.emit(ControllerEvent::Connected(connected));
         mic_connected(sh, &est.conn, &est.link, &est.control, mic_supported);
         if !reconnect {
             reconnect = true;
@@ -931,7 +970,7 @@ async fn session(
             AfterClose::Retry(reason) => {
                 sh.events.emit(ControllerEvent::Reconnecting { reason });
                 tokio::time::sleep(backoff).await;
-                refresh_and_recheck(sh, &ep, &mut reflector, tasks).await;
+                refresh_and_recheck(sh, &ep, &client, &mut info, &mut reflector, tasks).await;
             }
         }
     }
@@ -953,15 +992,35 @@ fn set_network_report(sh: &Arc<Shared>, r: NetworkReport) {
 }
 
 /// 重连前刷新地址反射；外部地址变了（多半换了网络）就在后台重新判断网络情况。
+/// 反射失败时看看服务器的反射端点是不是变了（服务器重启过），变了就按新的重建。
 async fn refresh_and_recheck(
     sh: &Arc<Shared>,
     ep: &Endpoint,
+    client: &Client,
+    info: &mut vv_proto::api::InfoResponse,
     reflector: &mut Option<Reflector>,
     tasks: &mut Tasks,
 ) {
     let Some(r) = reflector else { return };
     let before = r.current();
-    let main = r.refresh(ep).await.map_err(|e| e.to_string());
+    let mut main = r.refresh(ep).await;
+    if main.is_err()
+        && let Ok(new) = client.info().await
+        && reflect_changed(info, &new)
+    {
+        tracing::info!("[网络] 服务器的地址反射端点变了（多半重启过），重新建立");
+        *info = new;
+        if let Some(old) = &before {
+            ep.remove_external_addr(old).await;
+        }
+        let Some(mut fresh) = Reflector::new(client, info) else {
+            *reflector = None;
+            return;
+        };
+        main = fresh.refresh(ep).await;
+        *r = fresh;
+    }
+    let main = main.map_err(|e| e.to_string());
     let changed = match &main {
         Ok(a) => Some(*a) != before,
         Err(_) => false,
@@ -1330,7 +1389,7 @@ async fn connect_once(
             dial_addr(sh.cfg.path_mode, &r.addr, relay)
         })
     };
-    let conn = establish(ep, &host_addr, rev_rx, relay.is_some(), relookup).await?;
+    let conn = establish(ep, &host_addr, rev_rx, want_relay, relookup).await?;
 
     // 配对。
     let mut host_name = alias_name.clone();
@@ -1491,7 +1550,7 @@ async fn establish(
     ep: &Endpoint,
     host: &EndpointAddr,
     rev_rx: &mut mpsc::Receiver<Connection>,
-    has_relay: bool,
+    relay_available: bool,
     relookup: impl Fn() -> BoxFuture<Result<EndpointAddr, Error>>,
 ) -> Result<Connection, Error> {
     // 丢掉之前残留的反向连接。
@@ -1562,16 +1621,19 @@ async fn establish(
                 }
             }
             _ = &mut deadline => {
-                let hint = if has_relay {
-                    "直连和中转都没能连通，请检查服务器的中转端口（UDP）是否放行"
+                let hint = if relay_available {
+                    "直连和中转都没能连通：对方可能刚离线，请过一分钟再试；一直这样请检查服务器的中转端口（UDP）是否放行"
                 } else {
                     "双方可能都在对称型 NAT 后面；请让会合服务器开启 UDP 中转（--relay-ports）"
                 };
-                return Err(Error::ConnectFailed(format!(
-                    "{} 秒内没有连通（{}）。{hint}",
-                    CONNECT_TIMEOUT.as_secs(),
-                    fwd_err.unwrap_or_else(|| "超时".to_string())
-                )));
+                return Err(Error::ConnectFailed {
+                    detail: format!(
+                        "{} 秒内没有连通（{}）。{hint}",
+                        CONNECT_TIMEOUT.as_secs(),
+                        fwd_err.unwrap_or_else(|| "超时".to_string())
+                    ),
+                    relay_available,
+                });
             }
         }
     }
@@ -1814,6 +1876,47 @@ fn xfer_dialer(
             watch_relayed(conn, relays, move |r| ft.set_link_relayed(&peer, epoch, r)).await;
         });
     })
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+
+    /// 对方一直离线：任意 10 分钟内“找不到”的次数留在服务器的上限（20 次）以内，并有余量。
+    #[test]
+    fn offline_host_never_trips_the_server_limit() {
+        // 断线后可能先有几次别的失败（查得到但连不上），基准间隔从哪里开始都要成立。
+        for warmup in 0..6 {
+            let mut next = Duration::from_secs(1);
+            for _ in 0..warmup {
+                assert!(retry_delay(&mut next, &Error::Timeout) <= RETRY_MAX);
+            }
+            let mut t = Duration::ZERO;
+            let mut at = Vec::new();
+            while t < Duration::from_secs(3 * 3600) {
+                at.push(t);
+                t += retry_delay(&mut next, &Error::DeviceNotFound);
+            }
+            let window = Duration::from_secs(600);
+            let worst = at
+                .iter()
+                .map(|s| at.iter().filter(|x| *x >= s && **x - *s <= window).count())
+                .max()
+                .unwrap();
+            assert!(worst <= 18, "{worst}");
+        }
+    }
+
+    #[test]
+    fn other_errors_still_retry_within_15_seconds() {
+        let mut next = Duration::from_secs(1);
+        let d: Vec<u64> = (0..7)
+            .map(|_| retry_delay(&mut next, &Error::ServerUnreachable("x".into())).as_secs())
+            .collect();
+        assert_eq!(d, [1, 2, 4, 8, 15, 15, 15]);
+        assert_eq!(retry_delay(&mut next, &Error::RateLimited).as_secs(), 45);
+        assert_eq!(retry_delay(&mut next, &Error::HostStarting).as_secs(), 15);
+    }
 }
 
 #[cfg(test)]

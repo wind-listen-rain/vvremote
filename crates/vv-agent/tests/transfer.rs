@@ -202,7 +202,7 @@ async fn wait_item(
     id: TransferId,
     secs: u64,
     what: &str,
-    f: impl Fn(&vv_agent::TransferInfo) -> bool,
+    mut f: impl FnMut(&vv_agent::TransferInfo) -> bool,
 ) -> vv_agent::TransferInfo {
     let t = Instant::now();
     loop {
@@ -614,4 +614,37 @@ async fn relay_is_rate_limited() {
     println!("放开限速后约 {fast:.0} Mbps");
     assert!(fast > 30.0, "放开后应明显变快：{fast:.1} Mbps");
     wait_done(&p.cft, id, 60).await;
+}
+
+/// 慢线路：发送方把数据全交给本机的发送缓冲区之后，还要很久才送完。只要对方确认的位置还在前进就继续等，
+/// 不会误判“等对方保存文件超时”而重来。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn slow_line_does_not_time_out_while_progressing() {
+    let p = pair(Opts {
+        mode: PathMode::Relay,
+        relay_limit_mbps: 8,
+        server_relay_mbps: Some(200.0),
+        ..Default::default()
+    })
+    .await;
+    wait_can_send(&p.cft, &p.host_peer).await;
+    // 10 MB 按 8 Mbps 要约 10 秒，远超过 3 秒的“没有进展”时限；整个文件都装得进 32 MB 的发送缓冲区。
+    p.cft.debug_set_saved_timeout(Duration::from_secs(3));
+    let f = p.src.0.join("慢线路.bin");
+    let h = make_file(&f, 10_000_000, 11);
+    let t = Instant::now();
+    let id = p.cft.send_file(&p.host_peer, &f).unwrap();
+    let mut running = false;
+    let done = wait_item(&p.cft, id, 60, "传完", |i| {
+        running |= i.state == TransferState::Running;
+        assert!(
+            !running || matches!(i.state, TransferState::Running | TransferState::Done),
+            "中途不该重来：{i:?}"
+        );
+        i.state == TransferState::Done
+    })
+    .await;
+    assert!(t.elapsed() > Duration::from_secs(6), "{:?}", t.elapsed());
+    assert_eq!(done.resumed_from, 0);
+    assert_eq!(hash_file(&p.hrecv.join("慢线路.bin")), h);
 }

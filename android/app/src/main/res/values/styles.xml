@@ -41,7 +41,13 @@
         <item name="android:lineSpacingMultiplier">1.15</item>
     </style>
 
-    <style name="VvPrimaryButton" parent="@android:style/Widget.Material.Button.Colored">
+    <!-- Android 5 没有 Button.Colored（API 23 才有），用普通按钮加颜色代替；6 起见 values-v23 -->
+    <style name="VvPrimaryButtonBase" parent="@android:style/Widget.Material.Button">
+        <item name="android:backgroundTint">@color/vv_primary_button_v21</item>
+        <item name="android:textColor">@color/vv_primary_button_text_v21</item>
+    </style>
+
+    <style name="VvPrimaryButton" parent="VvPrimaryButtonBase">
         <item name="android:minHeight">52dp</item>
         <item name="android:textSize">17sp</item>
     </style>

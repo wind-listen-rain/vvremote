@@ -25,6 +25,22 @@ pub struct Client {
     key: Option<[u8; 32]>,
 }
 
+/// 测试用：把某个主机名解析成指定的地址（模拟动态域名换 IP）。
+static HOST_OVERRIDES: std::sync::Mutex<Vec<(String, IpAddr)>> = std::sync::Mutex::new(Vec::new());
+
+/// 测试用，见 [`HOST_OVERRIDES`]。再次设置同一个主机名时替换。
+#[doc(hidden)]
+pub fn override_host_for_tests(host: &str, ip: IpAddr) {
+    let mut g = HOST_OVERRIDES.lock().expect("锁中毒");
+    g.retain(|(h, _)| h != host);
+    g.push((host.to_string(), ip));
+}
+
+fn host_override(host: &str) -> Option<IpAddr> {
+    let g = HOST_OVERRIDES.lock().expect("锁中毒");
+    g.iter().find(|(h, _)| h == host).map(|(_, ip)| *ip)
+}
+
 /// 内部用的请求失败原因。
 enum PostError {
     Status(StatusCode, String),
@@ -49,10 +65,13 @@ impl Client {
             .trim_end_matches(']')
             .to_string();
         let port = base.port_or_known_default().unwrap_or(80);
-        let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
-            .await
-            .map_err(|e| Error::ServerUnreachable(format!("无法解析 {host}：{e}")))?
-            .collect();
+        let addrs: Vec<SocketAddr> = match host_override(&host) {
+            Some(ip) => vec![SocketAddr::new(ip, port)],
+            None => tokio::net::lookup_host((host.as_str(), port))
+                .await
+                .map_err(|e| Error::ServerUnreachable(format!("无法解析 {host}：{e}")))?
+                .collect(),
+        };
         let chosen = addrs
             .iter()
             .find(|a| a.is_ipv4())
@@ -302,6 +321,23 @@ pub fn server_list(primary: &str, candidates: &[String]) -> Vec<String> {
     out
 }
 
+/// 连不上服务器之后，重新选一次地址有没有可能选出不同的结果：有几个候选地址，或者唯一的地址是域名
+/// （域名可能已经指向新的 IP，例如家里宽带重拨后的动态域名）。只有一个 IP 地址时没有意义。
+pub(crate) fn worth_repicking(servers: &[String]) -> bool {
+    match servers {
+        [] => false,
+        [one] => one.parse::<reqwest::Url>().is_ok_and(|u| {
+            u.host_str().is_some_and(|h| {
+                h.trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .parse::<IpAddr>()
+                    .is_err()
+            })
+        }),
+        _ => true,
+    }
+}
+
 /// 选中的服务器地址。
 #[derive(Debug, Clone)]
 pub struct Picked {
@@ -313,6 +349,26 @@ pub struct Picked {
     pub url: String,
     /// 它在候选列表里的位置（0 起）。
     pub index: usize,
+}
+
+impl Picked {
+    /// 与正在用的地址（`url` 和当初解析到的 IP）相比是不是换了：地址不同，或者域名没变但指向了新的 IP。
+    pub(crate) fn differs_from(&self, url: &str, ip: IpAddr) -> bool {
+        self.url != url || self.client.server_ip() != ip
+    }
+}
+
+/// 两次 `/v1/info` 里的地址反射端点是不是不同（服务器重启后端点的身份会变，旧的连不上了）。
+pub(crate) fn reflect_changed(a: &InfoResponse, b: &InfoResponse) -> bool {
+    let key = |i: &InfoResponse| {
+        (
+            i.reflect_id,
+            i.reflect_port,
+            i.reflect_alt_id,
+            i.reflect_alt_port,
+        )
+    };
+    key(a) != key(b)
 }
 
 /// 一个地址试通了：客户端、`/v1/info` 的回答、地址原文。
@@ -667,6 +723,18 @@ mod tests {
         assert!(!looks_peer_hosted(&v(&[
             "http://192.168.1.5:7843",
             "http://203.0.113.5:7843"
+        ])));
+    }
+
+    #[test]
+    fn repicking_a_single_address() {
+        assert!(!worth_repicking(&[]));
+        assert!(!worth_repicking(&v(&["http://203.0.113.5:7843"])));
+        assert!(!worth_repicking(&v(&["http://[2001:db8::1]:7843"])));
+        assert!(worth_repicking(&v(&["http://home.example:7843"])));
+        assert!(worth_repicking(&v(&[
+            "http://203.0.113.5:7843",
+            "http://203.0.113.6:7843"
         ])));
     }
 

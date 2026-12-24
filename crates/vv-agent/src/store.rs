@@ -263,6 +263,52 @@ fn now_unix() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+/// 读一个 JSON 列表文件；不存在时为空。内容解析不了（断电、磁盘错误、被别的软件改写）时返回
+/// [`LoadError::Corrupt`]，读不出来（没有权限、被占用）时返回 [`LoadError::Io`]：前者可以备份后重来，
+/// 后者可能只是一时的，不能动文件。
+fn load_json<T: serde::de::DeserializeOwned + Default>(path: &Path) -> Result<T, LoadError> {
+    match std::fs::read(path) {
+        Ok(b) => serde_json::from_slice(&b).map_err(|e| LoadError::Corrupt(storage_err(path, e))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
+        Err(e) => Err(LoadError::Io(storage_err(path, e))),
+    }
+}
+
+enum LoadError {
+    Corrupt(Error),
+    Io(Error),
+}
+
+impl From<LoadError> for Error {
+    fn from(e: LoadError) -> Self {
+        match e {
+            LoadError::Corrupt(e) | LoadError::Io(e) => e,
+        }
+    }
+}
+
+/// 同 [`load_json`]，但内容坏了时把原文件改名成 `<文件名>.损坏-<时间>` 留作备份，按空列表继续；
+/// 第二项是给用户看的说明（没坏时为 `None`）。
+fn load_or_set_aside<T: serde::de::DeserializeOwned + Default>(
+    path: &Path,
+) -> Result<(T, Option<String>), Error> {
+    let e = match load_json(path) {
+        Ok(v) => return Ok((v, None)),
+        Err(LoadError::Io(e)) => return Err(e),
+        Err(LoadError::Corrupt(e)) => e,
+    };
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".损坏-{}", now_unix()));
+    let backup = path.with_file_name(name);
+    std::fs::rename(path, &backup).map_err(|e| storage_err(path, e))?;
+    let msg = format!(
+        "文件内容损坏，已改名备份为 {}，按空列表继续（{e}）",
+        backup.display()
+    );
+    tracing::warn!("{msg}");
+    Ok((T::default(), Some(msg)))
+}
+
 /// 被控端信任的一台主控端。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrustedDevice {
@@ -299,11 +345,16 @@ impl TrustStore {
     }
 
     fn load(&self) -> Result<TrustFile, Error> {
-        match std::fs::read_to_string(&self.path) {
-            Ok(s) => serde_json::from_str(&s).map_err(|e| storage_err(&self.path, e)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(TrustFile::default()),
-            Err(e) => Err(storage_err(&self.path, e)),
-        }
+        Ok(load_json(&self.path)?)
+    }
+
+    /// 文件内容坏了就改名备份、从空列表开始，返回给用户看的说明；没坏（或读不出来）时什么也不做。
+    /// 只在启动时和要修改列表时做：平时读到坏文件只当作“不信任”，不碰文件，也不断开正在控制的连接。
+    pub fn repair(&self) -> Option<String> {
+        let _g = self.lock.lock().expect("锁中毒");
+        load_or_set_aside::<TrustFile>(&self.path)
+            .ok()
+            .and_then(|(_, w)| w)
     }
 
     fn save(&self, f: &TrustFile) -> Result<(), Error> {
@@ -326,10 +377,17 @@ impl TrustStore {
         }
     }
 
-    /// 添加或更新一台设备。
+    /// 名单里确实没有这台设备。读不出来或内容坏了时返回 `false`（说不准）：正在控制的连接只在
+    /// 这里返回 `true` 时才断开，免得文件一时被占用就把所有人断掉。
+    pub fn surely_untrusted(&self, peer_id: &str) -> bool {
+        self.load()
+            .is_ok_and(|f| f.devices.iter().all(|d| d.peer_id != peer_id))
+    }
+
+    /// 添加或更新一台设备（原来的文件坏了时先备份，从空列表开始）。
     pub fn add(&self, peer_id: &str, name: &str) -> Result<TrustedDevice, Error> {
         let _g = self.lock.lock().expect("锁中毒");
-        let mut f = self.load()?;
+        let (mut f, _) = load_or_set_aside::<TrustFile>(&self.path)?;
         f.version = 1;
         f.devices.retain(|d| d.peer_id != peer_id);
         let dev = TrustedDevice {
@@ -345,7 +403,7 @@ impl TrustStore {
     /// 按完整身份移除。
     pub fn remove(&self, peer_id: &str) -> Result<Option<TrustedDevice>, Error> {
         let _g = self.lock.lock().expect("锁中毒");
-        let mut f = self.load()?;
+        let (mut f, _) = load_or_set_aside::<TrustFile>(&self.path)?;
         let Some(pos) = f.devices.iter().position(|d| d.peer_id == peer_id) else {
             return Ok(None);
         };
@@ -392,11 +450,16 @@ impl KnownHosts {
     }
 
     fn load(&self) -> Result<KnownFile, Error> {
-        match std::fs::read_to_string(&self.path) {
-            Ok(s) => serde_json::from_str(&s).map_err(|e| storage_err(&self.path, e)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(KnownFile::default()),
-            Err(e) => Err(storage_err(&self.path, e)),
-        }
+        Ok(load_json(&self.path)?)
+    }
+
+    /// 文件内容坏了就改名备份、从空列表开始，返回给用户看的说明；没坏（或读不出来）时什么也不做。
+    /// 之后连每台电脑都要重新输入配对码（身份由配对重新确认，不会因此认错电脑）。
+    pub fn repair(&self) -> Option<String> {
+        let _g = KNOWN_LOCK.lock().expect("锁中毒");
+        load_or_set_aside::<KnownFile>(&self.path)
+            .ok()
+            .and_then(|(_, w)| w)
     }
 
     fn save(&self, f: &KnownFile) -> Result<(), Error> {
@@ -427,7 +490,7 @@ impl KnownHosts {
     /// 记住（或更新）设备码对应的被控端。
     pub fn pin(&self, code: &str, peer_id: &str, name: &str) -> Result<(), Error> {
         let _g = KNOWN_LOCK.lock().expect("锁中毒");
-        let mut f = self.load()?;
+        let (mut f, _) = load_or_set_aside::<KnownFile>(&self.path)?;
         f.version = 1;
         f.hosts.retain(|h| h.device_code != code);
         f.hosts.push(KnownHost {
@@ -804,7 +867,65 @@ mod tests {
         std::fs::write(dir.join(TRUSTED_DEVICES_FILE), b"not json").unwrap();
         let t = TrustStore::new(dir.join(TRUSTED_DEVICES_FILE));
         assert!(t.get("aa").is_none());
+        assert!(t.list().is_err());
+        assert!(
+            !t.surely_untrusted("aa"),
+            "读不懂时说不准，不能断开已有连接"
+        );
+        assert!(dir.join(TRUSTED_DEVICES_FILE).exists(), "只读不碰文件");
+        // 配对（添加）时备份坏文件，从空列表开始。
+        t.add("aa", "x").unwrap();
+        assert_eq!(t.list().unwrap().len(), 1);
+        assert!(!t.surely_untrusted("aa") && t.surely_untrusted("bb"));
+        assert_eq!(backups(&dir, TRUSTED_DEVICES_FILE), [b"not json".to_vec()]);
+        assert!(t.repair().is_none(), "没坏时什么也不做");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 备份文件的内容。
+    fn backups(dir: &Path, name: &str) -> Vec<Vec<u8>> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| {
+                p.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with(&format!("{name}.损坏-"))
+            })
+            .map(|p| std::fs::read(p).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn corrupted_known_hosts_is_set_aside() {
+        let dir = tmp();
+        std::fs::create_dir_all(&dir).unwrap();
+        let bad = b"\xff\xfe{half".to_vec();
+        std::fs::write(dir.join(KNOWN_HOSTS_FILE), &bad).unwrap();
+        let k = KnownHosts::new(dir.join(KNOWN_HOSTS_FILE));
+        assert!(k.by_code("123456789").is_err());
+        assert!(k.repair().unwrap().contains("损坏"));
+        assert!(k.by_code("123456789").unwrap().is_none());
+        k.pin("123456789", "p1", "A").unwrap();
+        assert!(k.repair().is_none());
+        assert_eq!(k.list().unwrap().len(), 1);
+        assert_eq!(backups(&dir, KNOWN_HOSTS_FILE), [bad]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 读不出来（不是内容坏了）：不动文件，也说不准信不信任。
+    #[test]
+    fn unreadable_file_is_left_alone() {
+        let dir = tmp();
+        let p = dir.join(TRUSTED_DEVICES_FILE);
+        std::fs::create_dir_all(&p).unwrap(); // 同名文件夹：读会出错，但不是“不存在”
+        let t = TrustStore::new(p.clone());
+        assert!(t.repair().is_none());
         assert!(t.add("aa", "x").is_err());
+        assert!(t.get("aa").is_none());
+        assert!(!t.surely_untrusted("aa"));
+        assert!(p.is_dir());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

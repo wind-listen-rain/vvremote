@@ -61,8 +61,6 @@ public class MainActivity extends Activity {
     private static final String DEBUG_MIC_TEST = "vv_mic_test";
     /** 调试版：本进程里之后的每次连接都停在打开画面之前（由 vv_hold_stream 打开）。 */
     private static boolean debugHoldAll;
-    /** 本次运行里用户点“关闭”关掉的版本（同一版本本次运行不再显示）。 */
-    private static String closedUpdateVersion;
     /** 正在后台检查新版本（免得重复检查）。 */
     private static volatile boolean updateChecking;
     /** 下次打开时不管到没到时间都检查一次（调试版指定了测试地址时）。 */
@@ -75,13 +73,49 @@ public class MainActivity extends Activity {
     private EditText deviceCode;
     private boolean formatting;
 
+    /** 申请通知权限的请求码。 */
+    private static final int REQ_NOTIFICATIONS = 1;
+    private static final String STATE_CONNECT_CODE = "pending_connect_code";
+    private static final String STATE_CONNECT_HOLD = "pending_connect_hold";
+    private static final String STATE_CONNECT_EXTEND = "pending_connect_extend";
+
+    /** 等用户回答通知权限的对话框，回答之后（不管允不允许）再发起的连接。 */
+    private static final class PendingConnect {
+        String code;
+        String pairingCode;
+        boolean hold;
+        boolean extend;
+    }
+
+    private PendingConnect pendingConnect;
+    /** 发出申请之后，窗口失去过焦点（对话框确实出来过）。 */
+    private boolean permissionDialogShown;
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         settings = new VvSettings(this);
         recent = new RecentHosts(this);
         buildUi();
+        if (savedInstanceState != null && savedInstanceState.getString(STATE_CONNECT_CODE) != null) {
+            // 权限对话框还开着时界面被重建（例如系统切换了深色）：回答之后仍要接着连
+            pendingConnect = new PendingConnect();
+            pendingConnect.code = savedInstanceState.getString(STATE_CONNECT_CODE);
+            pendingConnect.hold = savedInstanceState.getBoolean(STATE_CONNECT_HOLD);
+            pendingConnect.extend = savedInstanceState.getBoolean(STATE_CONNECT_EXTEND);
+            permissionDialogShown = true;
+        }
         handleDebugIntent(getIntent());
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle out) {
+        super.onSaveInstanceState(out);
+        if (pendingConnect != null) {
+            out.putString(STATE_CONNECT_CODE, pendingConnect.code);
+            out.putBoolean(STATE_CONNECT_HOLD, pendingConnect.hold);
+            out.putBoolean(STATE_CONNECT_EXTEND, pendingConnect.extend);
+        }
     }
 
     @Override
@@ -93,9 +127,12 @@ public class MainActivity extends Activity {
     @Override
     public void onConfigurationChanged(android.content.res.Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
-        // 横竖屏切换时换用对应的布局（窄屏一列 / 宽屏两栏），保留已输入的设备码
+        // 横竖屏切换时换用对应的布局（窄屏一列 / 宽屏两栏），保留已输入的设备码和“当作对方的副屏”的勾选
         String typed = deviceCode != null ? deviceCode.getText().toString() : "";
+        android.widget.CheckBox old = findViewById(R.id.extend_display);
+        boolean extend = old != null && old.isChecked();
         buildUi();
+        ((android.widget.CheckBox) findViewById(R.id.extend_display)).setChecked(extend);
         deviceCode.setText(typed);
         deviceCode.setSelection(deviceCode.getText().length());
         refresh();
@@ -187,8 +224,7 @@ public class MainActivity extends Activity {
         });
         findViewById(R.id.update_close).setOnClickListener(v -> {
             if (shownUpdate != null) {
-                closedUpdateVersion = shownUpdate.version;
-                AppLog.i("[更新] 用户关闭了版本 " + shownUpdate.version + " 的提示（本次运行不再显示）");
+                UpdateCheck.closeForNow(shownUpdate.version);
             }
             showUpdate(null);
         });
@@ -247,9 +283,6 @@ public class MainActivity extends Activity {
                 }
                 if (manual) {
                     Toast.makeText(this, shown.line(), Toast.LENGTH_LONG).show();
-                    if (shown.available()) {
-                        closedUpdateVersion = null; // 用户主动查的：关掉过也再显示
-                    }
                 }
                 if (shown.available()) {
                     showUpdate(shown);
@@ -266,7 +299,7 @@ public class MainActivity extends Activity {
         if (card == null) {
             return;
         }
-        boolean show = r != null && r.available() && r.version != null && !r.version.equals(closedUpdateVersion);
+        boolean show = r != null && r.available() && r.version != null && !UpdateCheck.isClosedForNow(r.version);
         shownUpdate = show ? r : null;
         card.setVisibility(show ? View.VISIBLE : View.GONE);
         findViewById(R.id.update_gap).setVisibility(show ? View.VISIBLE : View.GONE);
@@ -372,16 +405,64 @@ public class MainActivity extends Activity {
             showServerDialog();
             return;
         }
-        askNotificationPermission();
+        if (pendingConnect != null) {
+            return; // 权限对话框已经弹出来了（连点两下）：等它的结果
+        }
+        if (needNotificationPermission()) {
+            // 先等用户回答再打开连接页：同时打开的话，对话框会被连接页和远程画面压在下面，用户看不到。
+            pendingConnect = new PendingConnect();
+            pendingConnect.code = code;
+            pendingConnect.pairingCode = pairingCode;
+            pendingConnect.hold = hold;
+            pendingConnect.extend = extend;
+            permissionDialogShown = false;
+            requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, REQ_NOTIFICATIONS);
+            return;
+        }
+        startConnect(code, pairingCode, hold, extend);
+    }
+
+    private void startConnect(String code, String pairingCode, boolean hold, boolean extend) {
         ConnectionController.get(this).connect(this, code, pairingCode, hold || debugHoldAll, extend);
         startActivity(new Intent(this, ConnectActivity.class));
     }
 
     /** Android 13 起显示通知要用户允许（连接期间的前台服务通知）。拒绝了也照常连接。 */
-    private void askNotificationPermission() {
-        if (Build.VERSION.SDK_INT >= 33
-                && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 1);
+    private boolean needNotificationPermission() {
+        return Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED;
+    }
+
+    /** 权限的事有结果了：接着连（没有等着的连接时什么也不做）。 */
+    private void continuePendingConnect() {
+        PendingConnect p = pendingConnect;
+        pendingConnect = null;
+        if (p != null) {
+            startConnect(p.code, p.pairingCode, p.hold, p.extend);
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] results) {
+        super.onRequestPermissionsResult(requestCode, permissions, results);
+        if (requestCode == REQ_NOTIFICATIONS) {
+            // 允许、拒绝、被打断（结果为空）都接着连：通知只影响通知栏里的“断开”
+            AppLog.i("通知权限：" + (results.length == 0 ? "没有回答"
+                    : results[0] == PackageManager.PERMISSION_GRANTED ? "允许" : "拒绝"));
+            continuePendingConnect();
+        }
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        // 兜底：对话框已经不在了（窗口重新拿到焦点）却没有收到结果时也接着连，免得“连接”按不动。
+        // 正常情况下结果先到，这里没有等着的连接。
+        if (!hasFocus) {
+            permissionDialogShown = pendingConnect != null;
+        } else if (permissionDialogShown) {
+            permissionDialogShown = false;
+            continuePendingConnect();
         }
     }
 
@@ -401,8 +482,6 @@ public class MainActivity extends Activity {
                     showServerDialog();
                     return true;
                 case 2:
-                    Toast.makeText(this, "分辨率、帧率、码率由 vv远程 按测速结果自动选择，这里的这三项不起作用。",
-                            Toast.LENGTH_LONG).show();
                     startActivity(new Intent(this, StreamSettings.class));
                     return true;
                 case 3:

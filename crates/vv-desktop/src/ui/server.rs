@@ -499,8 +499,8 @@ impl VvApp {
         let p = palette(ui);
         self.top_bar(ui, st, "添加设备", true);
         let code = match &self.core {
-            Some(c) => c.join_code(),
-            None => builtin_server::join_code(st),
+            Some(c) => c.join_code_view(),
+            None => Some(builtin_server::join_code(st)),
         };
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
@@ -509,8 +509,12 @@ impl VvApp {
                     ui.scroll_to_cursor(Some(Align::TOP));
                 }
                 let code = match code {
-                    Ok(c) => c,
-                    Err(e) => {
+                    None => {
+                        card(ui, |ui| spinner_line(ui, "正在读取连接码…"));
+                        return;
+                    }
+                    Some(Ok(c)) => c,
+                    Some(Err(e)) => {
                         card(ui, |ui| {
                             banner(ui, Tone::Warn, |ui| {
                                 ui.add(egui::Label::new(e).wrap());
@@ -595,6 +599,37 @@ pub fn sync_server_fields(draft: &mut Settings, now: &Settings) {
     draft.builtin_server = now.builtin_server.clone();
 }
 
+/// 在设置页点“保存”之前，服务器这一步还差什么没做。
+#[derive(Debug, PartialEq, Eq)]
+pub enum BeforeSave {
+    /// 可以直接保存。
+    Ready,
+    /// 粘了一个好的连接码、还没点“使用这个连接码”：先用上它，再保存。
+    ApplyJoinCode,
+    /// 还不能保存：留在设置页，提示这句话。
+    Stay(String),
+}
+
+/// 判断点“保存”时要不要先处理服务器这一步（`builtin_on`：这台电脑现在正当服务器）。
+pub fn before_save(choice: ServerChoice, join_input: &str, builtin_on: bool) -> BeforeSave {
+    match choice {
+        ServerChoice::JoinCode if !join_input.trim().is_empty() => {
+            match vv_proto::joincode::decode(join_input) {
+                Ok(_) => BeforeSave::ApplyJoinCode,
+                Err(e) => BeforeSave::Stay(format!(
+                    "还没有保存：{}",
+                    vv_proto::joincode::explain(join_input, e)
+                )),
+            }
+        }
+        ServerChoice::ThisComputer if !builtin_on => BeforeSave::Stay(
+            "还没有保存：你选了“把这台电脑当服务器”，但还没有打开，请点那一栏下面的“把这台电脑当服务器”按钮；不想打开的话，改选别的方式再保存"
+                .into(),
+        ),
+        _ => BeforeSave::Ready,
+    }
+}
+
 /// 把用户粘贴进“服务器地址”框里的连接码认出来：是连接码时返回它（原文），并把地址框恢复成 `before`。
 pub fn take_join_code_from_field(field_text: &mut String, before: &str) -> Option<String> {
     if vv_proto::joincode::looks_like(field_text) {
@@ -648,6 +683,38 @@ mod tests {
         let mut g = "203.0.113.8".to_string();
         assert_eq!(take_join_code_from_field(&mut g, "x"), None);
         assert_eq!(g, "203.0.113.8");
+    }
+
+    /// 点“保存”时：粘了连接码要先用上，连接码有错、“当服务器”没打开时留在设置页说明原因。
+    #[test]
+    fn saving_does_not_drop_the_join_code() {
+        let code = vv_client::servers::join_code_for(
+            &["http://203.0.113.7:7843".to_string()],
+            Some("abcd"),
+            None,
+        )
+        .unwrap();
+        use ServerChoice::*;
+        assert_eq!(before_save(JoinCode, "  ", false), BeforeSave::Ready);
+        assert_eq!(
+            before_save(JoinCode, &format!("“{code}”"), false),
+            BeforeSave::ApplyJoinCode
+        );
+        let broken = &code[..code.len() - 3];
+        match before_save(JoinCode, broken, false) {
+            BeforeSave::Stay(m) => {
+                assert!(m.starts_with("还没有保存"), "{m}");
+                assert!(!m.contains(broken), "提示里不带连接码");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(
+            before_save(ThisComputer, "", false),
+            BeforeSave::Stay(_)
+        ));
+        assert_eq!(before_save(ThisComputer, "", true), BeforeSave::Ready);
+        // 选了别的方式时，粘贴框里剩下的内容不管。
+        assert_eq!(before_save(Manual, &code, false), BeforeSave::Ready);
     }
 
     #[test]

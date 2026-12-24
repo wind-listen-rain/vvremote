@@ -30,7 +30,7 @@ pub mod sys;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -58,7 +58,7 @@ const LINK_REQUEST_GAP: Duration = Duration::from_secs(3);
 const UPDATE_GAP: Duration = Duration::from_millis(200);
 /// 同一个对方同时在收的文件最多几个。
 const MAX_INCOMING_PER_PEER: usize = 4;
-/// 连接没断却接连出错时，同一个文件最多自动重试几次。
+/// 连接没断却接连出错时，同一个文件最多自动重试几次（中间有进展就重新数）。
 const MAX_LIVE_RETRIES: u32 = 3;
 
 /// 传文件的设置。
@@ -317,6 +317,37 @@ pub(crate) struct Inner {
     /// 接收：每个临时文件一把锁，同一个文件同一时间只有一个接收任务在写（对方断线重发时，
     /// 旧的任务要先收好尾）。
     part_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// 发完后多久没有任何进展算超时（毫秒；[`send::SAVED_TIMEOUT`]，测试里可以改短）。
+    saved_timeout_ms: AtomicU64,
+}
+
+/// 连接还好好的却接连出错的次数（例如对方那边一直出问题）：试几次就算失败，不无休止地重试。
+/// 对方确认的位置比以往都靠前，说明在往前走，重新数。
+#[derive(Default)]
+struct LiveRetries {
+    id: TransferId,
+    count: u32,
+    /// 这个文件到过的最靠前的位置。
+    best: u64,
+}
+
+impl LiveRetries {
+    /// 又出错了一次，对方确认到了 `done`。返回是不是该放弃了。
+    fn failed(&mut self, id: TransferId, done: u64) -> bool {
+        if self.id != id {
+            *self = Self {
+                id,
+                count: 0,
+                best: 0,
+            };
+        }
+        if done > self.best {
+            self.best = done;
+            self.count = 0;
+        }
+        self.count += 1;
+        self.count > MAX_LIVE_RETRIES
+    }
 }
 
 /// 文件互传。克隆开销很小；一个程序通常只建一个，被控端和主控端共用。
@@ -357,6 +388,7 @@ impl FileTransfer {
                 wake: Notify::new(),
                 sweeper: AtomicBool::new(false),
                 part_locks: Mutex::default(),
+                saved_timeout_ms: AtomicU64::new(send::SAVED_TIMEOUT.as_millis() as u64),
             }),
         }
     }
@@ -364,6 +396,14 @@ impl FileTransfer {
     /// 设置事件的监听函数（替换之前的）。
     pub fn set_listener(&self, f: impl Fn(TransferEvent) + Send + Sync + 'static) {
         *self.inner.listener.write().expect("锁中毒") = Some(Arc::new(f));
+    }
+
+    /// 测试用：数据发完后多久没有任何进展算超时（默认 120 秒）。
+    #[doc(hidden)]
+    pub fn debug_set_saved_timeout(&self, d: Duration) {
+        self.inner
+            .saved_timeout_ms
+            .store(d.as_millis() as u64, Ordering::Relaxed);
     }
 
     pub fn settings(&self) -> TransferSettings {
@@ -979,8 +1019,7 @@ impl Inner {
 
     /// 一个对方的发送队列：一次发一个文件，按加入的先后。
     async fn pump(self: Arc<Self>, peer: String) {
-        // 连接还好好的却连续出错（例如对方那边一直出问题）：试几次就算失败，不无休止地重试。
-        let mut live_retries: (TransferId, u32) = (0, 0);
+        let mut live_retries = LiveRetries::default();
         loop {
             let next = {
                 let mut st = self.state.lock().expect("锁中毒");
@@ -1012,14 +1051,13 @@ impl Inner {
             };
             let conn = link.conn.clone();
             let outcome = send::run(&self, id, &peer, link).await;
-            if matches!(outcome, Outcome::Retry(_)) && conn.close_reason().is_none() {
-                live_retries = match live_retries {
-                    (i, n) if i == id => (i, n + 1),
-                    _ => (id, 1),
+            let give_up =
+                matches!(outcome, Outcome::Retry(_)) && conn.close_reason().is_none() && {
+                    let done = self.with_item(id, |it| it.info.done).unwrap_or(0);
+                    live_retries.failed(id, done)
                 };
-            }
             match outcome {
-                Outcome::Retry(why) if live_retries == (id, MAX_LIVE_RETRIES + 1) => {
+                Outcome::Retry(why) if give_up => {
                     self.finish(id, Outcome::Failed(format!("传输一再中断（{why}）")));
                 }
                 Outcome::Retry(why) => {
@@ -1170,6 +1208,24 @@ pub(crate) const fn chunk_size() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_retries_give_up_only_without_progress() {
+        let mut r = LiveRetries::default();
+        // 每次都比上次靠前：一直重试下去。
+        for k in 1..20u64 {
+            assert!(!r.failed(7, k * 1000));
+        }
+        // 停在原地：第 4 次放弃（最后一次有进展的失败算第 1 次）。
+        assert!(!r.failed(7, 19_000));
+        assert!(!r.failed(7, 5_000), "退回去的不算进展");
+        assert!(r.failed(7, 19_000));
+        // 换了文件重新数；从没有进展的也是第 4 次放弃。
+        assert_eq!(
+            (0..4).map(|_| r.failed(8, 0)).collect::<Vec<_>>(),
+            [false, false, false, true]
+        );
+    }
 
     #[test]
     fn rate_meter_and_bytes() {

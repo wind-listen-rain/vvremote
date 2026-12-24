@@ -62,6 +62,10 @@ pub enum Blocked {
     SecureDesktop,
 }
 
+/// 被控端的提示后面都带上的办法（完整安装由系统服务运行，管理员窗口、权限确认框、锁屏都拦不住它）。
+const FULL_INSTALL_HINT: &str =
+    "重新运行 vv远程 的安装程序、选“完整安装”，以后就能远程操作这类窗口。";
+
 impl Blocked {
     /// 告诉主控端的种类（不带程序名）。
     pub fn wire(&self) -> InputBlock {
@@ -88,15 +92,18 @@ impl Blocked {
     /// 被控端界面上显示的一句话。
     pub fn host_text(&self) -> String {
         match self {
-            Blocked::Elevated { exe } => match exe.as_deref().map(friendly_program) {
-                Some(name) => {
-                    format!("现在最前面的窗口（{name}）需要管理员权限，远程的键盘鼠标控制不了它。")
-                }
-                None => "现在最前面的窗口需要管理员权限，远程的键盘鼠标控制不了它。".into(),
-            },
-            Blocked::SecureDesktop => {
-                "屏幕上正在显示权限确认框或锁屏，远程无法操作，需要有人在这台电脑前处理。".into()
+            Blocked::Elevated { exe } => {
+                let name = exe
+                    .as_deref()
+                    .map(|e| format!("（{}）", friendly_program(e)))
+                    .unwrap_or_default();
+                format!(
+                    "现在最前面的窗口{name}需要管理员权限，远程的键盘鼠标控制不了它。{FULL_INSTALL_HINT}"
+                )
             }
+            Blocked::SecureDesktop => format!(
+                "屏幕上正在显示权限确认框或锁屏，远程无法操作，需要有人在这台电脑前处理。{FULL_INSTALL_HINT}"
+            ),
         }
     }
 }
@@ -121,13 +128,9 @@ fn friendly_program(exe: &str) -> String {
         .map_or_else(|| exe.to_string(), |(_, v)| v.to_string())
 }
 
-/// 主控端“正在控制”卡片上的一句话。
+/// 主控端“正在控制”卡片上的一句话（文字与移动端共用）。
 pub fn controller_text(b: InputBlock) -> String {
-    match b {
-        InputBlock::ElevatedWindow => "对方电脑最前面的窗口需要管理员权限，暂时控制不了它。可以请对方电脑前的人处理，或让对方用管理员身份运行 vv远程。".into(),
-        InputBlock::SecureDesktop => "对方电脑上正在显示权限确认框或锁屏，暂时控制不了，需要对方电脑前的人处理。".into(),
-        _ => "对方电脑暂时不接受远程的键盘鼠标操作。".into(),
-    }
+    vv_client::mobile::errors::input_block_text(b).to_string()
 }
 
 /// 主控端日志里的说法。
@@ -374,8 +377,9 @@ mod tests {
         };
         assert_eq!(
             b.host_text(),
-            "现在最前面的窗口（任务管理器）需要管理员权限，远程的键盘鼠标控制不了它。"
+            "现在最前面的窗口（任务管理器）需要管理员权限，远程的键盘鼠标控制不了它。重新运行 vv远程 的安装程序、选“完整安装”，以后就能远程操作这类窗口。"
         );
+        assert!(Blocked::SecureDesktop.host_text().contains("完整安装"));
         assert!(b.log_text().contains("Taskmgr.exe"));
         assert_eq!(b.wire(), InputBlock::ElevatedWindow);
         let other = Blocked::Elevated {

@@ -360,7 +360,70 @@ fn extend_shots() -> Vec<Shot> {
     let mut ready = state(host_running(), CtlPhase::Idle);
     ready.host.extend.driver = Some(ExtendDriver::Ready("Virtual Display Driver".into()));
     let ext = Some(super::SCROLL_TO_EXTEND);
+    // 与服务器失去联系；同时画面服务也有话要说（两条都在，互不覆盖）。
+    let mut lost = state(host_running(), CtlPhase::Idle);
+    lost.host.server_notice = Some(crate::core::errors::server_lost(None));
+    let mut lost_denied = lost.clone();
+    lost_denied.host.server_notice = Some(crate::core::errors::server_lost(Some(
+        &vv_agent::Error::AccessDenied,
+    )));
+    lost_denied.host.notice =
+        Some(crate::core::sunshine::SunshineIssue::NoDisplayOrEncoder.message());
+    // 很长的名字（最多 64 字）不能把按钮挤出窗口。
+    let long = "研发中心三楼靠窗第二排左数第四个工位的那台备用测试电脑（请勿关机，有问题联系值班同学）DESKTOP-9F8E7D6C5B4A";
+    let mut long_host = host_running();
+    long_host.connected = vec![ConnectedPeer {
+        peer_id: "a1".into(),
+        name: long.into(),
+        path_label: Some("直连".into()),
+        rtt_ms: Some(12.0),
+    }];
+    long_host.trusted[0].name = long.into();
+    let mut long_names = state(long_host, CtlPhase::Idle);
+    long_names.settings.remembered[0].custom_name = Some(long.into());
+    long_names.device_name = long.into();
+    let mut long_connected = connected.clone();
+    if let CtlPhase::Connected { host_name, .. } = &mut long_connected.ctl.phase {
+        *host_name = long.into();
+    }
+    // 正在启动时的长说明（会一直自动重试）。
+    let retrying = state(
+        HostView {
+            phase: HostPhase::Starting(format!(
+                "{} 30 秒后自动重试…",
+                crate::core::errors::friendly(&vv_agent::Error::AccessDenied)
+            )),
+            ..Default::default()
+        },
+        CtlPhase::Idle,
+    );
+    let mut long_toast = state(host_running(), CtlPhase::Idle);
+    long_toast.toast = Some(crate::core::host_ipc::SERVER_MOVED.into());
     vec![
+        shot("55-host-server-lost", lost, Page::Home, Some(0.0)),
+        shot("56-host-server-denied", lost_denied, Page::Home, Some(0.0)),
+        shot("57-long-names", long_names.clone(), Page::Home, Some(0.0)),
+        shot(
+            "57b-long-names-trusted",
+            long_names.clone(),
+            Page::Trusted,
+            Some(0.0),
+        ),
+        shot("57c-long-names-bottom", long_names, Page::Home, Some(1.0)),
+        shot(
+            "57d-long-name-connected",
+            long_connected,
+            Page::Home,
+            Some(0.0),
+        ),
+        shot("58-host-retrying-denied", retrying, Page::Home, Some(0.0)),
+        shot("59-long-toast", long_toast, Page::Home, Some(0.0)),
+        shot(
+            "60-host-mac-help-open",
+            state(host_running(), CtlPhase::Idle),
+            Page::Home,
+            Some(0.0),
+        ),
         option,
         shot("48-connecting-extend", connecting, Page::Home, None),
         shot("49-connected-extend", connected, Page::Home, None),
@@ -840,14 +903,17 @@ fn shots() -> Vec<Shot> {
     };
     let mut blocked_host = connected_host.clone();
     blocked_host.input_notice = Some(InputNotice {
-        text: "现在最前面的窗口（任务管理器）需要管理员权限，远程的键盘鼠标控制不了它。".into(),
+        text: crate::core::input_guard::Blocked::Elevated {
+            exe: Some("Taskmgr.exe".into()),
+        }
+        .host_text(),
         offer_admin: true,
     });
     let mut input_elevated = state(blocked_host, CtlPhase::Idle);
     input_elevated.admin = windows;
     let mut secure_host = connected_host.clone();
     secure_host.input_notice = Some(InputNotice {
-        text: "屏幕上正在显示权限确认框或锁屏，远程无法操作，需要有人在这台电脑前处理。".into(),
+        text: crate::core::input_guard::Blocked::SecureDesktop.host_text(),
         offer_admin: false,
     });
     let mut input_secure = state(secure_host, CtlPhase::Idle);
@@ -1269,6 +1335,7 @@ impl ShotApp {
         self.app.server_choice = s.server.choice;
         self.app.join_input = s.server.join_input.clone();
         self.app.server_details_open = s.server.details;
+        self.app.mac_help_open = s.name == "60-host-mac-help-open";
         // “当作对方的副屏”勾上的样子。
         self.app.extend_next = s.name == "47-idle-extend-option";
         ctx.set_theme(if self.dark { Theme::Dark } else { Theme::Light });

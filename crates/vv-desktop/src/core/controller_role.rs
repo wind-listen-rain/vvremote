@@ -18,7 +18,7 @@ use super::errors::friendly;
 use super::host_role::path_label;
 use super::input_guard;
 use super::keymap;
-use super::moonlight::{self, Moonlight};
+use super::moonlight::{self, ListError, Moonlight};
 use super::network;
 use super::quality::{
     self, CongestionWatch, History, LineLevel, LinkSample, ProbeOutcome, SegmentLog,
@@ -410,7 +410,8 @@ async fn session(
     //    键位方案要在 Moonlight 碰到对方的画面服务之前定好（对方换方案时会重启画面服务）。
     publish_net_hint(inner, &ctl);
     //    副屏也一样（对方要建虚拟屏、重启画面服务），排在键位方案之后。
-    let (paired, probe) = tokio::join!(
+    //    配对这一半出错（包括用户取消、隧道断开）时马上放弃测速，不让用户等它测完。
+    let both = tokio::try_join!(
         async {
             let k =
                 negotiate_keymap(inner, &ctl, &info, &mut ev, rx, &code, &name, &settings).await?;
@@ -425,10 +426,10 @@ async fn session(
             ensure_paired(inner, &moon, &ctl, &mut ev, &addr, rx, &code, &name).await?;
             Ok::<_, Stop>((k, e))
         },
-        run_probe(inner, &ctl, info.probe_supported, ceiling, true)
+        async { Ok(run_probe(inner, &ctl, info.probe_supported, ceiling, true).await) }
     );
-    let (keyboard_note, extend_mode) = match paired {
-        Ok(k) => k,
+    let ((keyboard_note, extend_mode), probe) = match both {
+        Ok(x) => x,
         Err(e) => {
             if extend {
                 ctl.extend_stop();
@@ -1214,6 +1215,34 @@ impl StreamWatch {
     }
 }
 
+/// 运行一次 `Moonlight list`，期间照样听着“取消”和隧道断开（丢掉还没结束的 `list` 会结束那个进程）。
+async fn check_paired(
+    inner: &Inner,
+    moon: &Moonlight,
+    ctl: &Controller,
+    ev: &mut ControllerEvents,
+    addr: &str,
+    rx: &mut mpsc::UnboundedReceiver<CtlCmd>,
+    timeout: Duration,
+) -> Result<Result<bool, ListError>, Stop> {
+    let check = moon.is_paired(addr, timeout);
+    tokio::pin!(check);
+    loop {
+        tokio::select! {
+            r = &mut check => return Ok(r),
+            e = ev.recv() => match e {
+                Some(ControllerEvent::Disconnected { error }) => return Err(tunnel_stop(&error)),
+                None => return Err("连接中断".to_string().into()),
+                Some(e) => on_net_event(inner, ctl, &e),
+            },
+            c = rx.recv() => match c {
+                Some(CtlCmd::Disconnect) | None => return Err(Stop::Cancelled),
+                Some(CtlCmd::PairingCode(_) | CtlCmd::LowerQuality | CtlCmd::Mic(_)) => {}
+            },
+        }
+    }
+}
+
 /// 确保本机的 Moonlight 已与对方的 Sunshine 配对；没有就自动配对。
 #[allow(clippy::too_many_arguments)]
 async fn ensure_paired(
@@ -1232,7 +1261,14 @@ async fn ensure_paired(
         "list_start",
         "运行 Moonlight list（检查是否已配对）",
     );
-    let paired = moon.is_paired(addr, inner.cfg.list_timeout).await?;
+    let limit = inner.cfg.list_timeout;
+    let mut first = check_paired(inner, moon, ctl, ev, addr, rx, limit).await?;
+    if first == Err(ListError::Slow) {
+        // 安装后第一次运行时常要等安全软件扫描完：再试一次，多等一会儿。
+        inner.progress("[控制] 本机的画面客户端启动较慢，再试一次…");
+        first = check_paired(inner, moon, ctl, ev, addr, rx, limit * 2).await?;
+    }
+    let paired = first.map_err(|e| e.to_string())?;
     inner.mark(MarkRole::Controller, "list_end", "Moonlight list 结束");
     if paired {
         inner.progress("[控制] 本机与对方已完成过画面配对");
@@ -1247,7 +1283,7 @@ async fn ensure_paired(
     let mut pair = moon
         .start_pair(addr, &pin)
         .map_err(|e| format!("无法启动 Moonlight：{e}"))?;
-    let r = pair_loop(inner, moon, ctl, ev, addr, rx, &pin).await;
+    let r = pair_loop(inner, moon, ctl, ev, addr, rx, &pin, &mut pair).await;
     // `pair` 不会自己退出，由我们结束。直接强制结束：配对结果已经由 `list` 从设置文件里确认过，
     // 它没有需要收尾的事；而请它正常退出时，它和 `list` 一样可能在退出过程中崩溃（见 moonlight.rs 开头）。
     let ex = pair.kill_and_wait().await;
@@ -1262,6 +1298,7 @@ async fn ensure_paired(
     r
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn pair_loop(
     inner: &Inner,
     moon: &Moonlight,
@@ -1270,6 +1307,7 @@ async fn pair_loop(
     addr: &str,
     rx: &mut mpsc::UnboundedReceiver<CtlCmd>,
     pin: &str,
+    pair: &mut Spawned,
 ) -> Result<(), Stop> {
     // 等 `pair` 把请求发到对方，再把 PIN 交给对方的 Sunshine。PIN 只写一次：多写的行会被下一次配对吃掉。
     let mut pin_sent = false;
@@ -1295,8 +1333,11 @@ async fn pair_loop(
                     && last_list.elapsed() < PAIR_LIST_MAX_GAP;
                 if !skip {
                     last_list = tokio::time::Instant::now();
-                    if moon.is_paired(addr, inner.cfg.list_timeout).await? {
-                        return Ok(());
+                    match check_paired(inner, moon, ctl, ev, addr, rx, inner.cfg.list_timeout).await? {
+                        Ok(true) => return Ok(()),
+                        // 这一次太慢：当作还没配好，接着等总时限。
+                        Ok(false) | Err(ListError::Slow) => {}
+                        Err(e) => return Err(e.to_string().into()),
                     }
                 }
                 if tokio::time::Instant::now() >= deadline {
@@ -1305,6 +1346,17 @@ async fn pair_loop(
                 // 跳过时只是读一下文件，可以看得勤一些，证书一出现就去确认。
                 next_check = tokio::time::Instant::now()
                     + if skip { PAIR_INI_POLL.min(inner.cfg.pair_poll) } else { inner.cfg.pair_poll };
+            }
+            // `pair` 正常时不会自己退出。它先退出了：马上看一次是不是其实已经配好，不是就不用再等——
+            // 问题在本机（缺运行库、被安全软件拦下等），不能让用户去折腾对方的电脑。
+            ex = pair.wait() => {
+                if check_paired(inner, moon, ctl, ev, addr, rx, inner.cfg.list_timeout).await? == Ok(true) {
+                    return Ok(());
+                }
+                return Err(format!(
+                    "本机的画面客户端（Moonlight）意外退出（{}），没能完成画面配对。请再试一次；一直这样的话，请看看它是不是被安全软件拦住了，或者重新安装 vv远程。",
+                    ex.text
+                ).into());
             }
             e = ev.recv() => match e {
                 Some(ControllerEvent::Disconnected { error }) => {

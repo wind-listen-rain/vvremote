@@ -36,6 +36,7 @@
         tools:replace="android:allowBackup,android:fullBackupContent,android:dataExtractionRules"
         tools:targetApi="31">
 
+        <!-- 我们的界面都不自己处理 uiMode：系统切换深色 / 浅色时重建界面，颜色才会整套换掉（上游的串流界面不动） -->
         <activity
             android:name=".ui.MainActivity"
             android:exported="true"
@@ -43,7 +44,7 @@
             android:theme="@style/VvTheme"
             android:resizeableActivity="true"
             android:windowSoftInputMode="adjustResize"
-            android:configChanges="mcc|mnc|touchscreen|keyboard|keyboardHidden|navigation|screenLayout|fontScale|uiMode|orientation|screenSize|smallestScreenSize|layoutDirection">
+            android:configChanges="mcc|mnc|touchscreen|keyboard|keyboardHidden|navigation|screenLayout|fontScale|orientation|screenSize|smallestScreenSize|layoutDirection">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
@@ -56,14 +57,14 @@
             android:theme="@style/VvTheme"
             android:resizeableActivity="true"
             android:launchMode="singleTop"
-            android:configChanges="mcc|mnc|touchscreen|keyboard|keyboardHidden|navigation|screenLayout|fontScale|uiMode|orientation|screenSize|smallestScreenSize|layoutDirection" />
+            android:configChanges="mcc|mnc|touchscreen|keyboard|keyboardHidden|navigation|screenLayout|fontScale|orientation|screenSize|smallestScreenSize|layoutDirection" />
 
         <activity
             android:name=".ui.AboutActivity"
             android:exported="false"
             android:theme="@style/VvTheme"
             android:resizeableActivity="true"
-            android:configChanges="mcc|mnc|touchscreen|keyboard|keyboardHidden|navigation|screenLayout|fontScale|uiMode|orientation|screenSize|smallestScreenSize|layoutDirection" />
+            android:configChanges="mcc|mnc|touchscreen|keyboard|keyboardHidden|navigation|screenLayout|fontScale|orientation|screenSize|smallestScreenSize|layoutDirection" />
 
         <activity
             android:name=".ui.ServerActivity"
@@ -71,7 +72,7 @@
             android:theme="@style/VvTheme"
             android:resizeableActivity="true"
             android:windowSoftInputMode="adjustResize"
-            android:configChanges="mcc|mnc|touchscreen|keyboard|keyboardHidden|navigation|fontScale|uiMode|layoutDirection" />
+            android:configChanges="mcc|mnc|touchscreen|keyboard|keyboardHidden|navigation|fontScale|layoutDirection" />
 
         <!-- 扫码：横竖屏切换时自己调整画面方向，不重建（免得重新打开摄像头） -->
         <activity
@@ -79,14 +80,14 @@
             android:exported="false"
             android:theme="@style/VvTheme"
             android:resizeableActivity="true"
-            android:configChanges="mcc|mnc|touchscreen|keyboard|keyboardHidden|navigation|screenLayout|fontScale|uiMode|orientation|screenSize|smallestScreenSize|layoutDirection" />
+            android:configChanges="mcc|mnc|touchscreen|keyboard|keyboardHidden|navigation|screenLayout|fontScale|orientation|screenSize|smallestScreenSize|layoutDirection" />
 
         <activity
             android:name=".ui.AddDeviceActivity"
             android:exported="false"
             android:theme="@style/VvTheme"
             android:resizeableActivity="true"
-            android:configChanges="mcc|mnc|touchscreen|keyboard|keyboardHidden|navigation|screenLayout|fontScale|uiMode|orientation|screenSize|smallestScreenSize|layoutDirection" />
+            android:configChanges="mcc|mnc|touchscreen|keyboard|keyboardHidden|navigation|screenLayout|fontScale|orientation|screenSize|smallestScreenSize|layoutDirection" />
 
         <!-- 上游的电脑列表不再是入口，也不对外开放 -->
         <activity

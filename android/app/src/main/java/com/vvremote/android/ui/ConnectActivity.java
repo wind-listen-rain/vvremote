@@ -83,7 +83,8 @@ public class ConnectActivity extends Activity implements ConnectionController.Ob
         if (isFinishing()) {
             return;
         }
-        boolean busy = c.phase == Phase.CONNECTING || c.phase == Phase.PREPARING
+        boolean closing = c.isClosing();
+        boolean busy = closing || c.phase == Phase.CONNECTING || c.phase == Phase.PREPARING
                 || (c.phase == Phase.READY && c.shouldAutoLaunch());
         // 连接、准备期间保持屏幕常亮
         if (busy) {
@@ -105,10 +106,11 @@ public class ConnectActivity extends Activity implements ConnectionController.Ob
         primary.setVisibility(View.GONE);
         primary.setOnClickListener(null);
         secondary.setVisibility(View.VISIBLE);
+        secondary.setEnabled(true);
         secondary.setText("断开连接");
         secondary.setOnClickListener(v -> c.disconnect());
         progress.setVisibility(busy ? View.VISIBLE : View.INVISIBLE);
-        status.setTextColor(getColor(R.color.vv_text));
+        status.setTextColor(Ui.color(this, R.color.vv_text));
 
         switch (c.phase) {
             case CONNECTING:
@@ -122,7 +124,7 @@ public class ConnectActivity extends Activity implements ConnectionController.Ob
             case PREPARING:
                 if (c.pictureError != null) {
                     status.setText("画面配对没有完成");
-                    status.setTextColor(getColor(R.color.vv_error));
+                    status.setTextColor(Ui.color(this, R.color.vv_error));
                     progress.setVisibility(View.INVISIBLE);
                     primary.setVisibility(View.VISIBLE);
                     primary.setText("重试画面配对");
@@ -136,7 +138,7 @@ public class ConnectActivity extends Activity implements ConnectionController.Ob
                     // 要当副屏，但对方没能准备好：说明原因，可以改为普通控制（对方的画面服务没有改动）。
                     progress.setVisibility(View.INVISIBLE);
                     status.setText("没能当对方的副屏");
-                    status.setTextColor(getColor(R.color.vv_error));
+                    status.setTextColor(Ui.color(this, R.color.vv_error));
                     primary.setVisibility(View.VISIBLE);
                     primary.setText("改为普通控制");
                     primary.setOnClickListener(v -> {
@@ -169,7 +171,7 @@ public class ConnectActivity extends Activity implements ConnectionController.Ob
                     return;
                 }
                 status.setText(c.endMessage != null ? c.endMessage : "连接已结束");
-                status.setTextColor(getColor(c.hostQuitMessage != null ? R.color.vv_text : R.color.vv_error));
+                status.setTextColor(Ui.color(this, c.hostQuitMessage != null ? R.color.vv_text : R.color.vv_error));
                 secondary.setText("返回");
                 secondary.setOnClickListener(v -> {
                     c.acknowledgeEnded();
@@ -189,12 +191,22 @@ public class ConnectActivity extends Activity implements ConnectionController.Ob
         primary.setEnabled(!(c.phase == Phase.READY || c.phase == Phase.PAUSED) || c.canOpenStream()
                 || (c.phase == Phase.READY && c.extendRefused()));
 
-        details.setText(detailsText());
-        String n = noticeText();
+        if (closing) {
+            // 正在收尾（一般不到一秒）：不管停在哪个阶段都这样显示
+            status.setText(c.isSwitching() ? "正在结束上一个连接…" : "正在断开…");
+            status.setTextColor(Ui.color(this, R.color.vv_text));
+            progress.setVisibility(View.VISIBLE);
+            primary.setVisibility(View.GONE);
+            secondary.setText(c.isSwitching() ? "取消" : "断开连接");
+            secondary.setEnabled(c.isSwitching());
+        }
+
+        details.setText(closing ? "" : detailsText());
+        String n = closing ? null : noticeText();
         notice.setVisibility(n == null ? View.GONE : View.VISIBLE);
         notice.setText(n);
 
-        if (c.phase == Phase.NEED_CODE && c.pairingPrompt != null) {
+        if (!closing && c.phase == Phase.NEED_CODE && c.pairingPrompt != null) {
             showCodeDialog();
         } else if (codeDialog != null) {
             codeDialog.dismiss();

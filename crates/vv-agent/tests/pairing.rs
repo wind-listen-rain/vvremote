@@ -471,7 +471,7 @@ async fn sunshine_pin_reaches_callback_and_returns_result() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn controller_learns_promptly_that_host_quit() {
-    let p = host_only().await;
+    let mut p = host_only().await;
     let dir = TempDir::new();
     let (_ctl, mut ev, _) = connect(
         ctl_cfg(&p.server.url(), &dir),
@@ -479,8 +479,19 @@ async fn controller_learns_promptly_that_host_quit() {
         Some(&p.host.pairing_code()),
     )
     .await;
+    // 等被控端也登记好控制通道：在那之前退出，告别发不出去，主控端只能看到笼统的“被控端已退出”。
+    wait_host_event(&mut p.host_events, 5, |e| {
+        matches!(e, HostEvent::ControllerConnected { .. })
+    })
+    .await;
+    // 收尾放到一边做：它还要等 QUIC 端点把关闭的包送完（正常很快，机器忙时最多约 3 秒），
+    // 这段时间与主控端多快得知无关，不能算进去。
     let t0 = std::time::Instant::now();
-    p.host.shutdown_with("对方关闭了“允许控制本机”").await;
+    let host = p.host;
+    let stop = tokio::spawn(async move {
+        host.shutdown_with("对方关闭了“允许控制本机”").await;
+        t0.elapsed()
+    });
     // 被控端主动、正常退出：主控端很快结束会话（不重连），并带上对方给的原因。
     let e = wait_ctl_event(&mut ev, 5, |e| {
         matches!(
@@ -498,7 +509,10 @@ async fn controller_learns_promptly_that_host_quit() {
             reason: "对方关闭了“允许控制本机”".into()
         }
     );
-    assert!(t0.elapsed() < Duration::from_secs(2), "{:?}", t0.elapsed());
+    let learned = t0.elapsed();
+    let stopped = stop.await.unwrap();
+    eprintln!("主控端得知 {learned:?}，被控端收完尾 {stopped:?}");
+    assert!(learned < Duration::from_secs(2), "{learned:?}");
 }
 
 /// 旧版本的被控端（不声明任何功能）退出时只说“被控端已退出”：新版本的主控端同样结束会话。
@@ -740,4 +754,334 @@ async fn host_not_yet_accepting_says_it_is_starting() {
     host.set_accepting(false);
     let (_c, mut ev) = Controller::start(ctl_cfg(&server.url(), &dir), &host.device_code(), None);
     assert_eq!(ev.wait_connected().await.unwrap_err(), Error::HostStarting);
+}
+
+/// 直接用 iroh 当主控端，开一条配对流并发出 `Start`，读到 `Reply` 后把流留着不回应。
+async fn start_pairing_and_stall(
+    conn: &iroh::endpoint::Connection,
+    code: &str,
+) -> (iroh::endpoint::SendStream, iroh::endpoint::RecvStream) {
+    use vv_proto::session::{PAIR_VERSION, PairMsg, STREAM_PAIR, encode_msg, to_hex};
+    let (_st, msg) = spake2::Spake2::<spake2::Ed25519Group>::start_a(
+        &spake2::Password::new(b"guess"),
+        &spake2::Identity::new(b"a"),
+        &spake2::Identity::new(b"b"),
+    );
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    send.write_all(&[STREAM_PAIR]).await.unwrap();
+    let start = PairMsg::Start {
+        version: PAIR_VERSION,
+        device_code: code.into(),
+        spake: to_hex(&msg),
+    };
+    send.write_all(&encode_msg(&start)).await.unwrap();
+    let mut len = [0u8; 4];
+    recv.read_exact(&mut len).await.unwrap();
+    let mut body = vec![0u8; u32::from_be_bytes(len) as usize];
+    recv.read_exact(&mut body).await.unwrap();
+    let reply: PairMsg = serde_json::from_slice(&body).unwrap();
+    assert!(matches!(reply, PairMsg::Reply { .. }), "{reply:?}");
+    (send, recv)
+}
+
+/// 拖到“未配对连接”的时限快到时才开流，收到 `Reply`（已经能自己判断猜得对不对）后不回应：照样计一次失败。
+/// 以前总时限会把整个握手掐断，不计失败，可以不受限制地一直猜。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn late_start_without_answer_still_counts_as_failure() {
+    let mut p = host_only().await;
+    p.host.debug_set_untrusted_timeout(Duration::from_secs(3));
+    let code = p.host.device_code();
+    let (_ep, conn) = raw_connect(&p.server.url(), &code, SecretKey::generate()).await;
+    let t0 = std::time::Instant::now();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let _streams = start_pairing_and_stall(&conn, &code).await;
+    let e = wait_host_event(&mut p.host_events, 25, |e| {
+        matches!(e, HostEvent::PairingFailed { .. })
+    })
+    .await;
+    let HostEvent::PairingFailed {
+        consecutive_failures,
+        ..
+    } = e
+    else {
+        unreachable!()
+    };
+    assert_eq!(consecutive_failures, 1);
+    assert!(
+        t0.elapsed() > Duration::from_secs(4),
+        "应当是等回应超时（而不是时限到了）才计的失败：{:?}",
+        t0.elapsed()
+    );
+    // 立刻断开也一样计。
+    let (_ep2, conn2) = raw_connect(&p.server.url(), &code, SecretKey::generate()).await;
+    let _streams2 = start_pairing_and_stall(&conn2, &code).await;
+    conn2.close(0u32.into(), b"bye");
+    let e = wait_host_event(&mut p.host_events, 25, |e| {
+        matches!(e, HostEvent::PairingFailed { .. })
+    })
+    .await;
+    assert!(matches!(
+        e,
+        HostEvent::PairingFailed {
+            consecutive_failures: 2,
+            ..
+        }
+    ));
+}
+
+/// 连上后什么都不做：时限一到就断开，不计失败。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn silent_unpaired_connection_is_closed_without_counting() {
+    let mut p = host_only().await;
+    p.host.debug_set_untrusted_timeout(Duration::from_secs(1));
+    let (_ep, conn) = raw_connect(
+        &p.server.url(),
+        &p.host.device_code(),
+        SecretKey::generate(),
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(8), conn.closed())
+        .await
+        .expect("应当被断开");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        !std::iter::from_fn(|| p.host_events.try_recv())
+            .any(|e| matches!(e, HostEvent::PairingFailed { .. }))
+    );
+}
+
+/// 有人占着配对（收到 `Reply` 后不回应）时，后来的人不会一直干等：排队有上限，得到“正忙”，也不计他失败。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queued_pairing_is_told_busy() {
+    let mut p = host_only().await;
+    let code = p.host.device_code();
+    let (_ep, conn) = raw_connect(&p.server.url(), &code, SecretKey::generate()).await;
+    let _streams = start_pairing_and_stall(&conn, &code).await;
+    let dir = TempDir::new();
+    let t0 = std::time::Instant::now();
+    let (_c, mut ev) = Controller::start(
+        ctl_cfg(&p.server.url(), &dir),
+        &code,
+        Some(&p.host.pairing_code()),
+    );
+    assert_eq!(ev.wait_connected().await.unwrap_err(), Error::HostBusy);
+    assert!(t0.elapsed() < Duration::from_secs(15), "{:?}", t0.elapsed());
+    // 前一个最终只计一次失败；之后正确的配对码照常可用。
+    wait_host_event(&mut p.host_events, 20, |e| {
+        matches!(e, HostEvent::PairingFailed { .. })
+    })
+    .await;
+    let (ctl, _ev, _) = connect(
+        ctl_cfg(&p.server.url(), &dir),
+        &code,
+        Some(&p.host.pairing_code()),
+    )
+    .await;
+    ctl.shutdown().await;
+}
+
+/// 信任列表文件坏了：正在控制的连接不受影响；新设备照样能配对上（坏文件留作备份），之后免码重连。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn corrupted_trust_list_does_not_lock_everyone_out() {
+    let p = host_only().await;
+    let file = p._host_dir.0.join("trusted-devices.json");
+    let first = TempDir::new();
+    let (ctl, _ev, info) = connect(
+        ctl_cfg(&p.server.url(), &first),
+        &p.host.device_code(),
+        Some(&p.host.pairing_code()),
+    )
+    .await;
+    std::fs::write(&file, b"{\"devices\":[{").unwrap();
+    // 定期检查每 2 秒一次：坏文件说明不了谁被移除了，连接和新的通道都照常。
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(ctl.is_connected());
+    tcp_echo(info.local_addr(p.sunshine.base).unwrap(), 500).await;
+    ctl.shutdown().await;
+
+    let dir = TempDir::new();
+    let (ctl, _ev, _) = connect(
+        ctl_cfg(&p.server.url(), &dir),
+        &p.host.device_code(),
+        Some(&p.host.pairing_code()),
+    )
+    .await;
+    ctl.shutdown().await;
+    assert_eq!(p.host.trusted_devices().unwrap().len(), 1);
+    let (ctl, _ev, _) = connect(ctl_cfg(&p.server.url(), &dir), &p.host.device_code(), None).await;
+    ctl.shutdown().await;
+    let kept = std::fs::read_dir(&p._host_dir.0)
+        .unwrap()
+        .filter(|e| {
+            let n = e.as_ref().unwrap().file_name();
+            n.to_string_lossy()
+                .starts_with("trusted-devices.json.损坏-")
+        })
+        .count();
+    assert_eq!(kept, 1);
+}
+
+/// 被控端存不下信任列表：主控端得到明确的说明，不会以为配对成功；配对码是对的，也不计失败。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unsaved_trust_is_reported_to_the_controller() {
+    let mut p = host_only().await;
+    // 用同名文件夹占住位置：读和写都会失败。
+    std::fs::create_dir(p._host_dir.0.join("trusted-devices.json")).unwrap();
+    let dir = TempDir::new();
+    let (_c, mut ev) = Controller::start(
+        ctl_cfg(&p.server.url(), &dir),
+        &p.host.device_code(),
+        Some(&p.host.pairing_code()),
+    );
+    assert_eq!(ev.wait_connected().await.unwrap_err(), Error::HostStorage);
+    assert!(vv_agent::known_hosts(&dir.0).unwrap().is_empty());
+    let evs: Vec<_> = std::iter::from_fn(|| p.host_events.try_recv()).collect();
+    assert!(
+        evs.iter()
+            .any(|e| matches!(e, HostEvent::Warning(w) if w.contains("保存信任列表失败")))
+    );
+    assert!(!evs.iter().any(|e| matches!(
+        e,
+        HostEvent::PairingFailed { .. } | HostEvent::Paired { .. }
+    )));
+}
+
+/// 主控端记住的电脑列表坏了：说明一声、备份，重新输入配对码就能连，而不是连哪台都报读写文件失败。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn corrupted_known_hosts_only_needs_pairing_again() {
+    let p = host_only().await;
+    let dir = TempDir::new();
+    let code = p.host.device_code();
+    let (ctl, _ev, _) = connect(
+        ctl_cfg(&p.server.url(), &dir),
+        &code,
+        Some(&p.host.pairing_code()),
+    )
+    .await;
+    ctl.shutdown().await;
+    std::fs::write(dir.0.join("known-hosts.json"), b"garbage").unwrap();
+    let (_c, mut ev) = Controller::start(ctl_cfg(&p.server.url(), &dir), &code, None);
+    wait_ctl_event(
+        &mut ev,
+        10,
+        |e| matches!(e, ControllerEvent::Warning(w) if w.contains("损坏")),
+    )
+    .await;
+    assert_eq!(
+        ev.wait_connected().await.unwrap_err(),
+        Error::PairingCodeRequired
+    );
+    let (ctl, _ev, _) = connect(
+        ctl_cfg(&p.server.url(), &dir),
+        &code,
+        Some(&p.host.pairing_code()),
+    )
+    .await;
+    ctl.shutdown().await;
+}
+
+/// 主控端突然消失（应用被系统杀掉，来不及告别）：在它自己的运行时里启动，然后把运行时整个扔掉。
+fn doomed_controller(
+    cfg: vv_agent::ControllerConfig,
+    code: &str,
+    pairing: Option<&str>,
+) -> (tokio::runtime::Runtime, Controller) {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let ctl = rt.block_on(async {
+        let (c, _ev, _) = connect(cfg, code, pairing).await;
+        c
+    });
+    (rt, ctl)
+}
+
+/// 主控端不告别地消失、同一身份马上重新连上：旧连接立即作废，过了它的超时时间也不会误报“已断开”；
+/// 新的那条真正断开时才报，而且只报一次。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vanished_controller_reconnecting_is_not_reported_as_gone() {
+    let mut p = host_only().await;
+    let dir = TempDir::new();
+    let (cfg, code, pcode) = (
+        ctl_cfg(&p.server.url(), &dir),
+        p.host.device_code(),
+        p.host.pairing_code(),
+    );
+    let (rt, first) =
+        tokio::task::spawn_blocking(move || doomed_controller(cfg, &code, Some(&pcode)))
+            .await
+            .unwrap();
+    wait_host_event(&mut p.host_events, 5, |e| {
+        matches!(e, HostEvent::ControllerConnected { .. })
+    })
+    .await;
+    rt.shutdown_background();
+    std::mem::forget(first); // 不让它的 drop 去关连接
+    let (ctl, _ev, info) =
+        connect(ctl_cfg(&p.server.url(), &dir), &p.host.device_code(), None).await;
+    // 旧连接自己的超时是 15 秒：等它过去。
+    tokio::time::sleep(Duration::from_secs(17)).await;
+    let evs: Vec<_> = std::iter::from_fn(|| p.host_events.try_recv()).collect();
+    assert!(
+        !evs.iter()
+            .any(|e| matches!(e, HostEvent::ControllerDisconnected { .. })),
+        "{evs:?}"
+    );
+    assert!(
+        evs.iter()
+            .any(|e| matches!(e, HostEvent::ControllerConnected { .. }))
+    );
+    tcp_echo(info.local_addr(p.sunshine.base).unwrap(), 500).await;
+    ctl.shutdown().await;
+    wait_host_event(&mut p.host_events, 5, |e| {
+        matches!(e, HostEvent::ControllerDisconnected { .. })
+    })
+    .await;
+}
+
+/// 同一个数据目录上开了两个主控程序连同一台电脑：先来的那个带着原因结束，不重连，两边不会互相挤来挤去。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn second_controller_with_same_identity_ends_the_first_for_good() {
+    let mut p = host_only().await;
+    let dir = TempDir::new();
+    let (_first, mut ev1, _) = connect(
+        ctl_cfg(&p.server.url(), &dir),
+        &p.host.device_code(),
+        Some(&p.host.pairing_code()),
+    )
+    .await;
+    let (second, mut ev2, info) =
+        connect(ctl_cfg(&p.server.url(), &dir), &p.host.device_code(), None).await;
+    let e = wait_ctl_event(&mut ev1, 5, |e| {
+        matches!(
+            e,
+            ControllerEvent::Reconnecting { .. } | ControllerEvent::Disconnected { .. }
+        )
+    })
+    .await;
+    assert!(
+        matches!(&e, ControllerEvent::Disconnected { error: Error::HostQuit { reason } }
+            if reason.contains("另一个 vv远程")),
+        "{e:?}"
+    );
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    while let Some(e) = ev2.try_recv() {
+        assert!(
+            !matches!(
+                e,
+                ControllerEvent::Reconnecting { .. } | ControllerEvent::Disconnected { .. }
+            ),
+            "{e:?}"
+        );
+    }
+    tcp_echo(info.local_addr(p.sunshine.base).unwrap(), 500).await;
+    assert_eq!(
+        std::iter::from_fn(|| p.host_events.try_recv())
+            .filter(|e| matches!(e, HostEvent::ControllerDisconnected { .. }))
+            .count(),
+        0
+    );
+    second.shutdown().await;
 }

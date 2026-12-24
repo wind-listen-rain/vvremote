@@ -43,7 +43,8 @@
 ; - 覆盖安装和卸载前，只按“可执行文件的完整路径在我们的安装目录里”来找要结束的进程，
 ;   绝不按进程名，所以不会误杀用户自己另装的 Sunshine / Moonlight（见 stop-vvremote.ps1）。
 ;
-; 本脚本只在 Mac 上用 makensis 编译通过，没有在真 Windows 上运行过。
+; 在 Mac 上用 makensis 编译。2026-12-21 在一台真 Windows 11 上走过：完整安装、卸载、重新安装。
+; 没有在真机上走过的：取消或失败之后重新启动服务（RestartServiceAfterFailure）。
 
 Unicode true
 ManifestDPIAware true
@@ -413,6 +414,14 @@ FunctionEnd
 ;     能结束安装目录里任何账号的进程（例如别的账号开着的界面）。
 ;   - PowerShell 不能运行（例如被组策略禁用）时，请用户自己确认程序已退出；万一文件仍被占用，
 ;     NSIS 写文件失败时会弹出“重试/忽略/中止”，用户还有机会手动关掉程序后重试。
+; 安装时在上面几处“取消”“没能关闭”之后、Abort 之前用（卸载不用，展开成空）：完整安装的覆盖安装已经先把系统服务
+; 停了，就这样退出的话，这台电脑从此不能被控制，直到重启；正远程连着来升级的人再也连不回来。
+!macro VV_RESTART_SERVICE UN
+!if "${UN}" == ""
+  Call RestartServiceAfterFailure
+!endif
+!macroend
+
 !macro VV_CLOSE_PROCESSES_FUNC UN
 Function ${UN}CloseOurProcesses
   Push $0
@@ -437,10 +446,12 @@ Function ${UN}CloseOurProcesses
     ; 检查不了（PowerShell 不能运行）。
     DetailPrint "无法自动检查（返回 $0）"
     MessageBox MB_OKCANCEL|MB_ICONEXCLAMATION "无法自动检查 vv远程 是否正在运行。$\r$\n$\r$\n请确认 vv远程 已经完全退出（包括远程画面窗口），然后点「确定」继续；点「取消」退出。" /SD IDOK IDOK done
+    !insertmacro VV_RESTART_SERVICE "${UN}"
     Abort "已取消。"
   ${EndIf}
 
   MessageBox MB_OKCANCEL|MB_ICONINFORMATION "vv远程 正在运行，需要先把它关掉才能继续。$\r$\n$\r$\n正在进行的远程控制会断开。点「确定」自动关闭并继续，点「取消」退出。" /SD IDOK IDOK stop
+  !insertmacro VV_RESTART_SERVICE "${UN}"
   Abort "已取消。"
 
 stop:
@@ -452,6 +463,7 @@ stop:
   ${EndIf}
   DetailPrint "没能全部关闭（返回 $0）"
   MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "没能关闭正在运行的 vv远程。$\r$\n$\r$\n请手动退出 vv远程（必要时在任务管理器里结束 vvremote.exe、sunshine.exe、Moonlight.exe），然后点「重试」。" /SD IDCANCEL IDRETRY stop
+  !insertmacro VV_RESTART_SERVICE "${UN}"
   Abort "vv远程 仍在运行，已停止。"
 
 done:
@@ -902,6 +914,7 @@ Function StopServiceForUpgrade
     ${EndIf}
     ${If} $3 >= 40
       MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "vv远程 后台服务在 40 秒内没有停下。$\r$\n$\r$\n点「重试」再等一会儿，点「取消」退出安装（不改动已装的文件）。" /SD IDCANCEL IDRETRY again
+      Call RestartServiceAfterFailure
       Abort "后台服务没有停下，已停止安装。"
       again:
       StrCpy $3 0
@@ -915,6 +928,48 @@ done:
   Pop $2
   Pop $1
   Pop $0
+FunctionEnd
+
+; 只在安装失败或取消时用：完整安装、而且系统服务还在时，把它重新启动。服务本来就在运行时不起作用；程序文件已经
+; 删掉一部分时启动不了，忽略。正常安装走不到这里（服务由后面的 service-install 启动）。
+Function RestartServiceAfterFailure
+  ${If} $FullInstall != 1
+    Return
+  ${EndIf}
+  Push $0
+  Push $1
+  ReadRegStr $0 HKLM "SYSTEM\CurrentControlSet\Services\${SVC_NAME}" "ImagePath"
+  ${If} $0 != ""
+    DetailPrint "安装没有完成，正在重新启动 vv远程 后台服务…"
+    StrCpy $0 1
+    ${If} ${FileExists} "$INSTDIR\${EXE}"
+      nsExec::ExecToLog '"$INSTDIR\${EXE}" --headless service-start'
+      Pop $0
+    ${EndIf}
+    ${If} $0 != 0
+      ; 退回 sc。服务可能还在停止的过程中（这时启动会失败），隔两秒再试，最多 5 次。
+      StrCpy $1 0
+      ${Do}
+        nsExec::ExecToLog '"$SYSDIR\sc.exe" start ${SVC_NAME}'
+        Pop $0
+        ${If} $0 == 0
+          ${Break}
+        ${EndIf}
+        IntOp $1 $1 + 1
+        ${If} $1 >= 5
+          ${Break}
+        ${EndIf}
+        Sleep 2000
+      ${Loop}
+    ${EndIf}
+  ${EndIf}
+  Pop $1
+  Pop $0
+FunctionEnd
+
+; 安装失败（例如拷文件时出错、用户中止）后，关掉安装窗口时调用。上面几处已经启动过的话，再来一次也没有影响。
+Function .onInstFailed
+  Call RestartServiceAfterFailure
 FunctionEnd
 
 ; 两种方式共用：把文件拷进 $INSTDIR（覆盖安装时先删掉上一版的程序文件，数据不在这里）。

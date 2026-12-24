@@ -270,16 +270,18 @@ impl VvApp {
     }
 
     /// 收到文件时请系统提醒用户（Windows 任务栏闪烁、Mac 程序坞图标跳动）：用户多半正看着远程画面的窗口。
-    pub(super) fn transfer_attention(&mut self, ctx: &Context, st: &CoreState) {
-        if st.transfers.attention != self.attention_seen {
-            self.attention_seen = st.transfers.attention;
-            if self.core.is_some() {
-                ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
-                    egui::UserAttentionType::Informational,
-                ));
-            }
+    /// 在 `logic` 里调用：窗口最小化时 `ui` 不会运行，而那正是最需要提醒的时候。
+    pub(super) fn transfer_attention(&mut self, ctx: &Context, attention: u64) {
+        if attention != self.attention_seen {
+            self.attention_seen = attention;
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                egui::UserAttentionType::Informational,
+            ));
         }
-        // 有文件在传时多刷新几次进度。
+    }
+
+    /// 有文件在传时多刷新几次进度。
+    pub(super) fn refresh_while_transferring(&self, ctx: &Context, st: &CoreState) {
         if st
             .transfers
             .items

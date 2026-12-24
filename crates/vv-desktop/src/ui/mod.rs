@@ -9,7 +9,7 @@ mod widgets;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui::{
     self, Align, CentralPanel, Context, CornerRadius, FontId, Id, Layout, Margin, Modal, RichText,
@@ -61,8 +61,12 @@ pub struct VvApp {
     allow_close: bool,
     started: bool,
     minimize_on_start: bool,
-    toast_since: Option<f64>,
-    last_show_check: f64,
+    /// 正在显示的提示和它开始显示的时间。
+    toast_shown: Option<(String, f64)>,
+    /// 上次看“别的实例请我们显示窗口”的时间（用系统时钟：窗口最小化时 egui 自己的时间不走）。
+    last_show_check: Option<Instant>,
+    /// 设置页打开期间上次重新列声音设备的时间。
+    last_audio_refresh: Option<Instant>,
     /// 截图模式：把设置页滚动到底部。
     pub scroll_to: Option<f32>,
     /// 进程收到退出信号（SIGTERM 等）后由外面置位：不再询问，直接按正常关闭流程退出。
@@ -81,6 +85,8 @@ pub struct VvApp {
     confirm_builtin_off: bool,
     /// 截图模式：内置服务器的“详细信息”默认展开。
     pub server_details_open: bool,
+    /// 截图模式：“对方点不了、打不了字？”默认展开。
+    pub mac_help_open: bool,
     /// 下一次连接“当作对方的副屏”（只影响这一次连接，不存进设置）。
     pub extend_next: bool,
 }
@@ -128,8 +134,9 @@ impl VvApp {
             allow_close: false,
             started: false,
             minimize_on_start,
-            toast_since: None,
-            last_show_check: 0.0,
+            toast_shown: None,
+            last_show_check: None,
+            last_audio_refresh: None,
             scroll_to: None,
             quit_requested: None,
             attention_seen: 0,
@@ -139,6 +146,7 @@ impl VvApp {
             public_addr_input: None,
             confirm_builtin_off: false,
             server_details_open: false,
+            mac_help_open: false,
             extend_next: false,
         }
     }
@@ -188,6 +196,7 @@ impl VvApp {
             c.clear_server_test();
             c.refresh_audio_devices();
         });
+        self.last_audio_refresh = Some(Instant::now());
         self.page = Page::Settings;
     }
 }
@@ -209,6 +218,16 @@ impl eframe::App for VvApp {
         } else {
             None
         };
+        // 这几件事窗口最小化时也要做（那时 `ui` 不运行）；请求一秒后再来，不然最小化后就没人叫醒我们了。
+        if let Some(attention) = self
+            .core
+            .as_ref()
+            .map(|c| c.with_state(|s| s.transfers.attention))
+        {
+            self.poll_show_request(ctx);
+            self.transfer_attention(ctx, attention);
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
         if let Some(why) = why {
             self.allow_close = true;
             self.close_dialog = CloseDialog::Hidden;
@@ -227,7 +246,6 @@ impl eframe::App for VvApp {
         }
         let st = self.state();
         if self.core.is_some() {
-            self.poll_show_request(&ctx);
             self.handle_close(&ctx, &st);
             ctx.request_repaint_after(Duration::from_millis(1000));
         }
@@ -250,7 +268,7 @@ impl eframe::App for VvApp {
         if self.core.is_some() {
             self.dropped_files(&ctx, &st);
         }
-        self.transfer_attention(&ctx, &st);
+        self.refresh_while_transferring(&ctx, &st);
         self.toast_area(&ctx, &st);
     }
 
@@ -307,8 +325,20 @@ fn spinner_line(ui: &mut Ui, text: &str) {
     let p = palette(ui);
     ui.horizontal(|ui| {
         ui.add(egui::Spinner::new().size(16.0).color(p.accent));
-        ui.label(RichText::new(text).color(p.muted));
+        // 横排里的文字默认不换行，出错重试的说明很长，会伸出卡片。
+        ui.add(egui::Label::new(RichText::new(text).color(p.muted)).wrap());
     });
+}
+
+/// 横排（图标后面）里的大字：放不下就换行。
+fn label_heavy_wrap(ui: &mut Ui, text: &str, size: f32) {
+    let p = palette(ui);
+    ui.add(egui::Label::new(RichText::new(text).font(heavy(size)).color(p.text)).wrap());
+}
+
+/// 提示显示多久（秒）：至少 2.5 秒，每个字再加 0.08 秒，最多 10 秒。
+fn toast_secs(text: &str) -> f64 {
+    (2.5 + text.chars().count() as f64 * 0.08).min(10.0)
 }
 
 fn label_heavy(ui: &mut Ui, text: &str, size: f32) {
@@ -349,11 +379,14 @@ impl VvApp {
     }
 
     fn poll_show_request(&mut self, ctx: &Context) {
-        let now = ctx.input(|i| i.time);
-        if now - self.last_show_check < 1.0 {
+        // 每次重绘都会来，只隔大约一秒看一次文件（留一点余量，免得一秒的定时重绘正好差一点点而隔次才看）。
+        if self
+            .last_show_check
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(900))
+        {
             return;
         }
-        self.last_show_check = now;
+        self.last_show_check = Some(Instant::now());
         let f = platform::show_request_file(&self.data_dir);
         if f.exists() {
             let _ = std::fs::remove_file(&f);
@@ -377,20 +410,30 @@ impl VvApp {
 
     fn toast_area(&mut self, ctx: &Context, st: &CoreState) {
         let Some(text) = &st.toast else {
-            self.toast_since = None;
+            self.toast_shown = None;
             return;
         };
         let now = ctx.input(|i| i.time);
-        let since = *self.toast_since.get_or_insert(now);
-        if now - since > 2.5 {
-            self.toast_since = None;
-            self.act(|c| c.clear_toast());
+        // 换了一条就重新计时。
+        let since = match &self.toast_shown {
+            Some((t, since)) if t == text => *since,
+            _ => {
+                self.toast_shown = Some((text.clone(), now));
+                now
+            }
+        };
+        if now - since > toast_secs(text) {
+            self.toast_shown = None;
+            self.act(|c| c.clear_toast_if(text));
             return;
         }
         ctx.request_repaint_after(Duration::from_millis(300));
-        egui::Area::new(Id::unique("toast"))
+        let max_width = (ctx.content_rect().width() - 72.0).max(160.0);
+        let area = egui::Area::new(Id::unique("toast"))
             .anchor(egui::Align2::CENTER_BOTTOM, Vec2::new(0.0, -24.0))
+            .sense(egui::Sense::click())
             .show(ctx, |ui| {
+                ui.set_max_width(max_width);
                 let dark = ui.visuals().dark_mode;
                 egui::Frame::NONE
                     .fill(if dark {
@@ -408,6 +451,11 @@ impl VvApp {
                         }));
                     });
             });
+        // 看完了可以点一下关掉。
+        if area.response.clicked() {
+            self.toast_shown = None;
+            self.act(|c| c.clear_toast_if(text));
+        }
     }
 }
 
@@ -449,7 +497,15 @@ impl VvApp {
                         self.act(|c| c.export_logs());
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        muted(ui, &format!("本机名称：{}", st.device_name));
+                        let p = palette(ui);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("本机名称：{}", st.device_name))
+                                    .small()
+                                    .color(p.muted),
+                            )
+                            .truncate(),
+                        );
                     });
                 });
                 if self.scroll_to.is_some_and(|v| v > 0.0) {
@@ -730,7 +786,7 @@ impl VvApp {
                             }
                         });
                     }
-                    if let Some(n) = &h.notice {
+                    for n in [&h.server_notice, &h.notice].into_iter().flatten() {
                         ui.add_space(4.0);
                         banner(ui, Tone::Warn, |ui| {
                             ui.add(egui::Label::new(n.as_str()).wrap());
@@ -753,9 +809,17 @@ impl VvApp {
                         }
                     }
                     if platform::HOST_NEEDS_PRIVACY_SETUP {
-                        note(ui, MAC_HOST_NOTE);
-                        ui.add_space(2.0);
-                        privacy_buttons(ui);
+                        egui::CollapsingHeader::new(
+                            RichText::new(MAC_HOST_HELP_TITLE).color(p.muted),
+                        )
+                        .id_salt(("mac-host-help", self.mac_help_open))
+                        .default_open(self.mac_help_open)
+                        .show(ui, |ui| {
+                            note(ui, MAC_HOST_NOTE);
+                            ui.add_space(2.0);
+                            privacy_buttons(ui);
+                        });
+                        note(ui, MAC_HOST_SLEEP_NOTE);
                     } else if st.host_service.is_some() {
                         // 后台服务方式：被控由高权限的后台进程负责，下面那句“确认框、锁屏会卡住”的提醒不再适用。
                     } else {
@@ -977,7 +1041,7 @@ impl VvApp {
                         .unwrap_or_else(|| vv_proto::format_code(device_code));
                     ui.horizontal(|ui| {
                         ui.add(egui::Spinner::new().size(18.0).color(p.accent));
-                        label_heavy(ui, &format!("正在连接「{who}」"), 16.0);
+                        label_heavy_wrap(ui, &format!("正在连接「{who}」"), 16.0);
                     });
                     muted(ui, &step_text(&st.ctl.phase));
                     if let CtlPhase::Connecting { hint, net_hint, .. } = &st.ctl.phase {
@@ -1009,7 +1073,7 @@ impl VvApp {
                         let (rect, _) =
                             ui.allocate_exact_size(Vec2::splat(12.0), egui::Sense::hover());
                         ui.painter().circle_filled(rect.center(), 5.0, p.ok);
-                        label_heavy(ui, &format!("正在控制「{host_name}」"), 16.0);
+                        label_heavy_wrap(ui, &format!("正在控制「{host_name}」"), 16.0);
                     });
                     ui.add_space(2.0);
                     // 线路好坏：彩色圆点 + 文字（对方版本较旧时没有）。
@@ -1308,6 +1372,12 @@ fn extend_fields(ui: &mut Ui, st: &CoreState) {
     if missing {
         banner(ui, Tone::Warn, |ui| {
             ui.add(egui::Label::new(VDD_HELP).wrap());
+            ui.add(
+                egui::Label::new(
+                    "装好后这一页不会马上变：把“允许控制本机”关掉再打开一次，这里就会更新。",
+                )
+                .wrap(),
+            );
             ui.add_space(2.0);
             ui.label(RichText::new(VDD_URL).small());
             ui.horizontal(|ui| {
@@ -1451,9 +1521,13 @@ pub const MIC_DEFAULT_OUTPUT_WARN: &str = "虚拟麦克风设备现在是系统�
 pub const CLIPBOARD_NOTE: &str = "远程控制时，在一台电脑上复制的文字，可以在另一台电脑上直接粘贴。只传文字（最多 1 MB），图片和文件不传；密码管理器里复制的密码不传。两台电脑都打开这一项才会同步。";
 pub const CLIPBOARD_MAC_NOTE: &str =
     "Mac 第一次同步时，系统可能会询问是否允许 vv远程 读取剪贴板（粘贴），请选“允许”。";
-/// Mac 当被控端时一直显示的说明。Sunshine 没有“辅助功能”权限时系统不报错、Sunshine 也不记日志
-/// （它移动指针用的接口不需要权限，点击和键盘用的需要），程序没法自己发现，所以把办法常驻在这里。
-pub const MAC_HOST_NOTE: &str = "对方能看到画面、鼠标指针也会动，但点不了、打不了字：这台 Mac 还没有允许画面服务 Sunshine 控制电脑。请点下面的“打开‘辅助功能’设置”，把列表里的 Sunshine 打开（列表里没有时，点“在访达中显示 Sunshine”，把它拖进列表），然后把“允许控制本机”关掉再打开一次。另外，Mac 锁屏或睡眠后对方看不到画面。";
+/// Mac 当被控端时，卡片上折叠着的一行；点开是 [`MAC_HOST_NOTE`]。
+pub const MAC_HOST_HELP_TITLE: &str = "对方点不了、打不了字？";
+/// Sunshine 没有“辅助功能”权限时系统不报错、Sunshine 也不记日志（它移动指针用的接口不需要权限，点击和键盘用的需要），
+/// 程序没法自己发现，所以只能说“多半是”，把办法放在这里。
+pub const MAC_HOST_NOTE: &str = "如果对方能看到画面、鼠标指针也会动，但点不了、打不了字，多半是这台 Mac 还没有允许画面服务 Sunshine 控制电脑。请点下面的“打开‘辅助功能’设置”，把列表里的 Sunshine 打开（列表里没有时，点“在访达中显示 Sunshine”，把它拖进列表），然后把“允许控制本机”关掉再打开一次。";
+/// Mac 当被控端时一直显示的一句。
+pub const MAC_HOST_SLEEP_NOTE: &str = "Mac 锁屏或睡眠后，对方看不到画面。";
 
 /// Mac 上给画面服务开权限用的几个按钮：打开系统设置里对应的页面、在访达里找到 Sunshine。
 fn privacy_buttons(ui: &mut Ui) {
@@ -1474,7 +1548,7 @@ fn privacy_buttons(ui: &mut Ui) {
     });
 }
 
-pub const ADMIN_NOTE: &str = "对方控制不了需要管理员权限的窗口（例如任务管理器）时，主界面会提示，可以点“以管理员身份重新启动”。这样每次都要在这台电脑上点一次权限确认；权限确认框和锁屏仍然控制不了；开机自启时不会自动以管理员身份运行。";
+pub const ADMIN_NOTE: &str = "对方控制不了需要管理员权限的窗口（例如任务管理器）时，主界面会提示，可以点“以管理员身份重新启动”。这样每次都要在这台电脑上点一次权限确认；权限确认框和锁屏仍然控制不了；开机自启时不会自动以管理员身份运行。想让这些情况都能远程操作，请重新运行 vv远程 的安装程序，选“完整安装”。";
 pub const MAC_SHORTCUTS_NOTE: &str = "对方是 Windows 电脑时，Command 当作 Ctrl，Control 当作 Windows 徽标键。远程窗口在前面时，Command+Tab 这类系统快捷键会发给远程电脑；切换远程电脑上的窗口用 Option+Tab。想回到这台 Mac，用鼠标点别的窗口，或按 Control+Option+Shift+Z。";
 
 fn step_text(phase: &CtlPhase) -> String {
@@ -1595,7 +1669,11 @@ impl VvApp {
                 label_heavy(ui, "关闭 vv远程？", 18.0);
                 note(
                     ui,
-                    "“允许控制本机”或远程控制正在进行。可以让 vv远程 在后台继续运行（窗口最小化到任务栏），也可以完全退出。",
+                    if cfg!(target_os = "macos") {
+                        "“允许控制本机”或远程控制正在进行。可以让 vv远程 在后台继续运行（窗口最小化到程序坞），也可以完全退出。"
+                    } else {
+                        "“允许控制本机”或远程控制正在进行。可以让 vv远程 在后台继续运行（窗口最小化到任务栏），也可以完全退出。"
+                    },
                 );
                 ui.add_space(8.0);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1678,6 +1756,15 @@ impl VvApp {
 impl VvApp {
     fn settings_page(&mut self, ui: &mut Ui, st: &CoreState) {
         self.top_bar(ui, st, "设置", true);
+        // 开着这一页去装虚拟音频设备的，装好后这里自己会变。
+        if self.core.is_some()
+            && self
+                .last_audio_refresh
+                .is_none_or(|t| t.elapsed() >= AUDIO_REFRESH)
+        {
+            self.last_audio_refresh = Some(Instant::now());
+            self.act(|c| c.refresh_audio_devices());
+        }
         let mut draft = self.draft.clone().unwrap_or_else(|| st.settings.clone());
         let mut save = false;
         let mut cancel = false;
@@ -1823,7 +1910,33 @@ impl VvApp {
         }
         if save {
             // 服务器：本机当服务器、用了连接码（立刻生效的操作）时以核心里最新的为准；手动填写时按输入框。
+            let mut joined = false;
+            match server::before_save(
+                self.server_choice(&draft),
+                &self.join_input,
+                self.current_settings(st).builtin_server.enabled,
+            ) {
+                server::BeforeSave::Ready => {}
+                server::BeforeSave::Stay(why) => {
+                    self.toast(&why);
+                    self.draft = Some(draft);
+                    return;
+                }
+                server::BeforeSave::ApplyJoinCode => {
+                    let text = self.join_input.clone();
+                    let mut r = None;
+                    self.act(|c| r = Some(c.apply_join_code(&text)));
+                    if let Some(Err(e)) = r {
+                        self.toast(&format!("还没有保存：{e}"));
+                        self.draft = Some(draft);
+                        return;
+                    }
+                    self.join_input.clear();
+                    joined = true;
+                }
+            }
             let now = self.current_settings(st);
+            draft.keep_runtime_fields(&now);
             let manual = self.server_choice(&draft) == server::ServerChoice::Manual
                 && !now.builtin_server.enabled;
             if !manual {
@@ -1842,10 +1955,12 @@ impl VvApp {
             let server_changed = draft.servers() != now.servers()
                 || draft.access_key != now.access_key
                 || draft.device_name != now.device_name;
+            let mut autostart_error = None;
             if draft.autostart != st.settings.autostart
                 && let Err(e) = platform::set_autostart(draft.autostart)
             {
-                self.toast(&format!("设置开机自启失败：{e}"));
+                tracing::warn!("设置开机自启失败：{e}");
+                autostart_error = Some(e.to_string());
                 draft.autostart = st.settings.autostart;
             }
             let host_on = matches!(st.host.phase, HostPhase::Running | HostPhase::Starting(_));
@@ -1854,10 +1969,13 @@ impl VvApp {
             self.act(|c| err = c.save_settings(draft2).err());
             match err {
                 Some(e) => self.toast(&e),
-                None if server_changed && host_on => {
-                    self.toast("已保存。重新打开“允许控制本机”后生效")
-                }
-                None => self.toast("已保存"),
+                None => self.toast(&saved_text(
+                    joined,
+                    server_changed,
+                    host_on,
+                    !st.host.connected.is_empty(),
+                    autostart_error.as_deref(),
+                )),
             }
             self.page = Page::Home;
             self.draft = None;
@@ -2000,6 +2118,7 @@ impl VvApp {
             let choice = self.server_choice(&draft);
             draft.access_key = draft.access_key.trim().to_string();
             draft.device_name = draft.device_name.trim().to_string();
+            draft.keep_runtime_fields(&self.current_settings(st));
             draft.setup_done = true;
             match choice {
                 server::ServerChoice::JoinCode => {
@@ -2036,7 +2155,7 @@ impl VvApp {
         self.top_bar(ui, st, "已信任的设备", true);
         note(
             ui,
-            "这些电脑以后连接本机不需要配对码。移除后，对方需要重新输入配对码才能连接；正在连接的会被立即断开。",
+            "这些设备以后连接本机不需要配对码。移除后，对方需要重新输入配对码才能连接；正在连接的会被立即断开。",
         );
         ui.add_space(8.0);
         ScrollArea::vertical()
@@ -2081,6 +2200,35 @@ impl VvApp {
                 }
             });
     }
+}
+
+/// 设置页打开期间多久重新列一次本机的声音设备。
+const AUDIO_REFRESH: Duration = Duration::from_secs(5);
+
+/// 保存设置之后的一句话。
+fn saved_text(
+    joined: bool,
+    host_input_changed: bool,
+    host_on: bool,
+    someone_connected: bool,
+    autostart_error: Option<&str>,
+) -> String {
+    let mut t = String::from(if joined {
+        "已保存，并改用了连接码里的服务器"
+    } else {
+        "已保存"
+    });
+    if host_input_changed && host_on {
+        t.push_str(if someone_connected {
+            "。现在有设备正在控制本机，关掉再打开“允许控制本机”后，新的设置才生效"
+        } else {
+            "，正在按新的设置重新打开“允许控制本机”"
+        });
+    }
+    if let Some(e) = autostart_error {
+        t.push_str(&format!("。但没能设置开机自启：{e}"));
+    }
+    t
 }
 
 fn stream_fields(ui: &mut Ui, draft: &mut Settings) {
@@ -2164,4 +2312,28 @@ fn stream_fields(ui: &mut Ui, draft: &mut Settings) {
         ui,
         "码率越高画面越清晰，但需要更快的网络。选“自动”时，每次连接先花一两秒测一下线路，找出不丢数据的最高速度，按它留出余量选码率（不超过最高码率）；线路窄或容易丢数据时还会自动降低分辨率和帧率。选“固定”时总用设定的码率，线路带不动时会提醒。",
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toast_time_depends_on_length() {
+        assert!((toast_secs("已复制") - 2.74).abs() < 0.001);
+        assert!(toast_secs(&"字".repeat(40)) > 5.0);
+        assert_eq!(toast_secs(&"字".repeat(500)), 10.0);
+    }
+
+    /// 保存之后的话：自启没设成时说得出来；换服务器时说清会不会自动生效。
+    #[test]
+    fn saved_texts() {
+        assert_eq!(saved_text(false, false, true, true, None), "已保存");
+        assert_eq!(saved_text(false, true, false, false, None), "已保存");
+        assert!(saved_text(false, true, true, false, None).contains("正在按新的设置重新打开"));
+        assert!(saved_text(false, true, true, true, None).contains("有设备正在控制本机"));
+        let t = saved_text(false, false, false, false, Some("请先拖进应用程序"));
+        assert_eq!(t, "已保存。但没能设置开机自启：请先拖进应用程序");
+        assert!(saved_text(true, false, false, false, None).contains("连接码里的服务器"));
+    }
 }

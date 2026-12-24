@@ -62,7 +62,7 @@ public final class ConnectionController implements PicturePairing.Listener {
     /** 这次连接用的候选地址（收到 server 事件时，用来判断用户这期间有没有改过服务器设置）。 */
     private List<String> sessionServers;
     /** 旧会话还在收尾时，新的连接请求先放在这里，等旧会话的 ended 再开始（本机端口只能有一份）。 */
-    private Runnable pendingStart;
+    private final StartQueue startQueue = new StartQueue();
 
     // ---- 界面读取的状态 ----
     public Phase phase = Phase.IDLE;
@@ -331,6 +331,16 @@ public final class ConnectionController implements PicturePairing.Listener {
         return session != null && !session.isEnded();
     }
 
+    /** 当前连接正在断开、还没收尾完（用户点了断开，或在给新的连接让路）。 */
+    public boolean isClosing() {
+        return isActive() && session.isClosing();
+    }
+
+    /** 正在结束上一个连接，结束后会自动开始新的。 */
+    public boolean isSwitching() {
+        return isActive() && startQueue.waiting();
+    }
+
     // ---- 用户操作 ----
 
     /**
@@ -346,12 +356,19 @@ public final class ConnectionController implements PicturePairing.Listener {
         final ScreenInfo screen = ScreenInfo.of(from);
         final String normalized = VvSettings.normalizeDeviceCode(code);
         Runnable start = () -> doConnect(normalized, pairingCode, hold, extend, screen);
-        if (isActive()) {
-            AppLog.i("先结束当前连接，再连接新的");
-            pendingStart = start;
-            session.close();
-        } else {
-            start.run();
+        switch (startQueue.request(isActive(), isClosing(), phase, deviceCode, extendRequested,
+                normalized, extend, pairingCode != null, start)) {
+            case IGNORE:
+                AppLog.i("已经在连接这台电脑，忽略重复的请求");
+                break;
+            case WAIT:
+                AppLog.i("先结束当前连接，再连接新的");
+                session.close();
+                changed();
+                break;
+            default:
+                start.run();
+                break;
         }
     }
 
@@ -427,7 +444,7 @@ public final class ConnectionController implements PicturePairing.Listener {
 
     /** 断开（会话在后台收尾，之后收到 ended）。 */
     public void disconnect() {
-        pendingStart = null;
+        startQueue.cancel();
         if (isActive()) {
             session.close();
             stageText = "正在断开…";
@@ -447,13 +464,13 @@ public final class ConnectionController implements PicturePairing.Listener {
 
     /** 画面配对完成并选定画质、还没自动打开过串流界面时为 true。 */
     public boolean shouldAutoLaunch() {
-        return phase == Phase.READY && !holdStream && !autoLaunched && !gameStarting && !extendRefused();
+        return phase == Phase.READY && !holdStream && !autoLaunched && !gameStarting && !extendRefused() && !isClosing();
     }
 
     /** 可以（重新）打开串流界面。 */
     public boolean canOpenStream() {
         return (phase == Phase.READY || phase == Phase.PAUSED) && pictureResult != null && qualityKnown && !gameStarting
-                && !extendRefused();
+                && !extendRefused() && !isClosing();
     }
 
     /** 打开上游的串流界面 Game。 */
@@ -476,10 +493,10 @@ public final class ConnectionController implements PicturePairing.Listener {
     public void onGameCreated(Activity g) {
         game = new WeakReference<>(g);
         gameStarting = false;
-        if (isActive()) {
+        if (isActive() && (phase == Phase.READY || phase == Phase.PAUSED || phase == Phase.STREAMING)) {
             phase = Phase.STREAMING;
         } else {
-            // 会话已经没了（例如刚好断开）：不该再串流
+            // 会话已经没了（例如刚好断开），或者已经换成了另一次连接：不该再串流
             g.finish();
         }
         changed();
@@ -591,10 +608,8 @@ public final class ConnectionController implements PicturePairing.Listener {
     private void onSessionEvent(VvSession s, String type, JSONObject ev) {
         if (s != session) {
             // 旧会话的事件：只关心它结束了没有（之后才能开始新的）
-            if ("ended".equals(type) && pendingStart != null && !isActive()) {
-                Runnable r = pendingStart;
-                pendingStart = null;
-                r.run();
+            if ("ended".equals(type) && startQueue.waiting() && !isActive()) {
+                startQueue.takeOnEnded().run();
             }
             return;
         }
@@ -748,14 +763,15 @@ public final class ConnectionController implements PicturePairing.Listener {
             picture.cancel();
             picture = null;
         }
+        finishGame();
+        Runnable next = startQueue.takeOnEnded();
+        if (next != null) {
+            // 是为了连新的才结束的：直接开始新的，不进入“已结束”（否则连接页会以为用户断开了，把自己关掉）
+            next.run();
+            return;
+        }
         phase = Phase.ENDED;
         pairingPrompt = null;
-        finishGame();
-        if (pendingStart != null) {
-            Runnable r = pendingStart;
-            pendingStart = null;
-            main.post(r);
-        }
     }
 
     // ---- 文字 ----

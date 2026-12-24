@@ -45,7 +45,7 @@ public final class LinkService extends Service {
     /** 更新通知文字（服务没在运行时什么也不做）。 */
     public static void update(Context context, String text) {
         lastText = text;
-        NotificationManager nm = context.getSystemService(NotificationManager.class);
+        NotificationManager nm = notificationManager(context);
         if (nm != null && VvSession.current() != null) {
             try {
                 nm.notify(NOTIFICATION_ID, build(context, text));
@@ -115,8 +115,13 @@ public final class LinkService extends Service {
         return null;
     }
 
+    /** 按名字取（minSdk 21：getSystemService(Class) 要 API 23）。 */
+    private static NotificationManager notificationManager(Context context) {
+        return (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
+    }
+
     private static Notification build(Context context, String text) {
-        NotificationManager nm = context.getSystemService(NotificationManager.class);
+        NotificationManager nm = notificationManager(context);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && nm != null) {
             NotificationChannel ch = new NotificationChannel(CHANNEL, "连接状态", NotificationManager.IMPORTANCE_LOW);
             ch.setDescription("与电脑保持连接时显示");

@@ -23,7 +23,10 @@ pub fn friendly(e: &Error) -> String {
         Error::LocalPortInUse { addr, .. } => format!(
             "本机的地址 {addr} 已被占用（可能有另一个连接正在使用）。请先断开其它连接后再试。"
         ),
-        Error::ConnectFailed(_) => "连不上对方电脑。双方网络可能都限制了直接连接，请让服务器管理员开启中转功能，或稍后再试。".into(),
+        Error::ConnectFailed {
+            relay_available, ..
+        } => vv_client::mobile::errors::connect_failed(*relay_available).into(),
+        Error::HostStorage => vv_client::mobile::errors::HOST_STORAGE.into(),
         Error::PairingCodeRequired => "第一次连接这台电脑，需要输入对方屏幕上显示的 6 位配对码。".into(),
         Error::PairingFailed { attempts_left: 0 } => "配对码不对。错误次数已达上限，对方的配对码已经更换，请向对方要新的配对码。".into(),
         Error::PairingFailed { attempts_left } => format!(
@@ -55,6 +58,9 @@ pub fn friendly(e: &Error) -> String {
 }
 
 /// 连不上服务器这类问题值得自动重试（例如开机自启时网络还没准备好）。
+///
+/// “访问密钥不对”也算：开机时系统时间还没校准的话，服务器会因为时间差太多而同样回这个错误，过一会儿对好时间就好了。
+/// 它重试得慢一些（见 [`retry_wait`]），界面照常显示原因，密钥真的填错时用户看得到。
 pub fn retryable(e: &Error) -> bool {
     matches!(
         e,
@@ -64,6 +70,35 @@ pub fn retryable(e: &Error) -> bool {
             | Error::Network(_)
             | Error::Timeout
             | Error::Server(_)
+            | Error::AccessDenied
+    )
+}
+
+/// 被服务器拒绝访问时至少隔多久再试：密钥真的不对时，不要一直去敲门。
+pub const ACCESS_DENIED_RETRY: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// 可重试的错误多久之后再试。`normal` 是平常的间隔，`denied` 是被拒绝访问时的间隔。
+pub fn retry_wait(
+    e: &Error,
+    normal: std::time::Duration,
+    denied: std::time::Duration,
+) -> std::time::Duration {
+    match e {
+        Error::AccessDenied => normal.max(denied),
+        _ => normal,
+    }
+}
+
+/// 被控端运行期间与服务器失去联系时，被控卡片上的一句话。`e` 是最近一次失败的原因。
+pub fn server_lost(e: Option<&Error>) -> String {
+    let why = match e {
+        Some(Error::AccessDenied) => {
+            "服务器拒绝访问：访问密钥可能换过了，也可能是本机的日期和时间不准。"
+        }
+        _ => "可能是服务器关了，或者本机断了网。",
+    };
+    format!(
+        "与服务器失去联系，新的设备暂时连不上本机（已经连着的不受影响）。{why}程序会一直自动重试，恢复后这条提示会消失。"
     )
 }
 
@@ -75,7 +110,15 @@ mod tests {
     fn no_command_line_jargon() {
         let samples = [
             Error::AccessDenied,
-            Error::ConnectFailed("x".into()),
+            Error::ConnectFailed {
+                detail: "x".into(),
+                relay_available: false,
+            },
+            Error::ConnectFailed {
+                detail: "x".into(),
+                relay_available: true,
+            },
+            Error::HostStorage,
             Error::RelayUnavailable,
             Error::HostIdentityChanged {
                 device_code: "123456789".into(),
@@ -102,5 +145,22 @@ mod tests {
             retryable(&Error::CaptivePortal)
                 && retryable(&Error::PeerServerUnreachable("x".into()))
         );
+        // 有没有中转，说法不同。
+        let t = |relay_available| {
+            friendly(&Error::ConnectFailed {
+                detail: "x".into(),
+                relay_available,
+            })
+        };
+        assert!(t(true).contains("中转端口（UDP）") && !t(true).contains("开启中转"));
+        assert!(t(false).contains("开启中转"));
+        // 访问被拒绝：值得重试，但间隔放长。
+        let s = std::time::Duration::from_secs;
+        assert!(retryable(&Error::AccessDenied));
+        assert_eq!(retry_wait(&Error::AccessDenied, s(10), s(30)), s(30));
+        assert_eq!(retry_wait(&Error::Timeout, s(10), s(30)), s(10));
+        assert!(!retryable(&Error::InvalidConfig("x".into())));
+        assert!(server_lost(Some(&Error::AccessDenied)).contains("访问密钥"));
+        assert!(server_lost(None).contains("失去联系"));
     }
 }

@@ -1022,7 +1022,7 @@ impl Connected {
                 InputBlock::SecureDesktop => "secure_desktop".to_string(),
                 _ => "unknown".to_string(),
             }),
-            message: b.map(input_text),
+            message: b.map(|b| super::errors::input_block_text(b).to_string()),
         });
     }
 
@@ -1077,14 +1077,6 @@ impl Connected {
             streaming: self.stream.is_some(),
             advice: self.advice.clone(),
         }));
-    }
-}
-
-fn input_text(b: InputBlock) -> String {
-    match b {
-        InputBlock::ElevatedWindow => "对方电脑最前面的窗口需要管理员权限，暂时控制不了它。可以请对方电脑前的人处理，或让对方用管理员身份运行 vv远程。".into(),
-        InputBlock::SecureDesktop => "对方电脑上正在显示权限确认框或锁屏，暂时控制不了，需要对方电脑前的人处理。".into(),
-        _ => "对方电脑暂时不接受远程的键盘鼠标操作。".into(),
     }
 }
 

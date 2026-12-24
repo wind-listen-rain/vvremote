@@ -22,6 +22,7 @@ pub mod state;
 pub mod sunshine;
 pub mod update;
 pub mod vdd;
+pub mod watchdog;
 pub mod winsvc;
 
 pub use app::{Core, CoreConfig, CoreEvent, HostBackend, Mark, MarkRole, Milestone};

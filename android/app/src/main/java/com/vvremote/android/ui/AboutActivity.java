@@ -20,7 +20,7 @@ public class AboutActivity extends Activity {
         ((TextView) findViewById(R.id.about_text)).setText(
                 "用安卓平板控制自己的电脑：输入对方的设备码即可连接，经你自己部署的服务器找到对方，"
                         + "能直连时直连，否则经服务器中转，全程端到端加密。\n\n"
-                        + "开源项目，源代码：https://github.com/wind-listen-rain/vv\n\n"
+                        + "开源项目，源代码：https://github.com/wind-listen-rain/vvremote\n\n"
                         + "本应用以 GNU 通用公共许可证第 3 版（GPLv3）发布，不提供任何担保。\n\n"
                         + "串流画面、声音和输入部分基于 Moonlight 的开源代码（moonlight-android v12.2，"
                         + "https://github.com/moonlight-stream/moonlight-android ，GPLv3）修改而成，"

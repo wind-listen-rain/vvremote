@@ -24,8 +24,8 @@ public final class GameOverlay implements VvGameHooks.OverlayHooks {
     private static final String PREF_TRACKPAD = "checkbox_touchscreen_trackpad";
 
     private final WeakHashMap<Activity, StreamOverlay> overlays = new WeakHashMap<>();
-    /** 每个串流界面一个：连接状态变了时请悬浮层更新麦克风的标记。 */
-    private final WeakHashMap<Activity, ConnectionController.Observer> micObservers = new WeakHashMap<>();
+    /** 每个串流界面一个：连接状态变了时请悬浮层更新麦克风的标记和画面上方的提示条。 */
+    private final WeakHashMap<Activity, ConnectionController.Observer> observers = new WeakHashMap<>();
 
     @Override
     public void onGameViewsReady(final Activity game, View streamView, Object connection) {
@@ -88,9 +88,19 @@ public final class GameOverlay implements VvGameHooks.OverlayHooks {
             }
         });
         overlays.put(game, o);
-        ConnectionController.Observer obs = o::onMicChanged;
-        micObservers.put(game, obs);
+        ConnectionController.Observer obs = () -> {
+            o.onMicChanged();
+            updateNotices(game, o);
+        };
+        observers.put(game, obs);
         ConnectionController.get(game).addObserver(obs);
+        updateNotices(game, o); // 打开画面之前就受阻的，也要说
+    }
+
+    /** 串流时连接页被画面完全盖住：重连、对方键鼠被拦住、线路拥堵要在画面上说。 */
+    private static void updateNotices(Activity game, StreamOverlay o) {
+        ConnectionController c = ConnectionController.get(game);
+        o.setNotices(c.reconnectText, c.hostInputNotice, c.linkAdvice);
     }
 
     @Override
@@ -119,7 +129,7 @@ public final class GameOverlay implements VvGameHooks.OverlayHooks {
     }
 
     public void onGameDestroyed(Activity game) {
-        ConnectionController.Observer obs = micObservers.remove(game);
+        ConnectionController.Observer obs = observers.remove(game);
         if (obs != null) {
             ConnectionController.get(game).removeObserver(obs);
         }

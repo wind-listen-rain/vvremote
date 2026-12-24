@@ -737,6 +737,12 @@ fn print_host_event(ev: HostEvent) {
             println!("[Sunshine] 主控端「{name}」发来 Moonlight 客户端「{client_name}」的配对 PIN")
         }
         HostEvent::Stats(s) => println!("{}", s.line),
+        HostEvent::ServerContact { error: Some(e), .. } => {
+            println!(
+                "[服务器] 与会合服务器失去联系，新的主控端暂时连不进来（已连上的不受影响）：{e}"
+            )
+        }
+        HostEvent::ServerContact { .. } => println!("[服务器] 又联系上会合服务器了"),
         HostEvent::Warning(w) => println!("[警告] {w}"),
         HostEvent::MicStarted { name, device, .. } => {
             println!("[麦克风] 「{name}」打开了麦克风，声音放进「{device}」")
